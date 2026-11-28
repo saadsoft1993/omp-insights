@@ -245,7 +245,7 @@ export class HubError extends ApiError {
 }
 
 /**
- * Hub-level calls omit the machine for the fleet session list, machines and memory. Machine-local
+ * Hub-level calls omit the machine for the fleet session list and machines. Machine-local
  * calls target an explicit machine; without a fleet the empty machine addresses the local hub.
  */
 export async function hubFetch<T>(name: string, init?: RequestInit, machine?: string): Promise<T> {

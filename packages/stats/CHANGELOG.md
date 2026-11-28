@@ -18,6 +18,16 @@
 - Shortcut keys are now unique; Model flow moved to `G Q`.
 - Cost totals are labelled "API-equivalent cost", and figures that count only requests tied to an account are labelled "on accounts".
 - The session watcher now syncs a written transcript within 2 seconds even while sessions keep writing; before, every new write pushed the sync back.
+## [19.1.1] - 2026-11-23
+
+### Added
+
+- Added `readDailyActivity()` for reading stored daily activity without being blocked by another process writing to the stats database; it returns `null` when no stats database exists.
+
+### Fixed
+
+- Fixed Spotlight baseline and adjusted-net calculations to use consistent result sets, improving headline and step-row accuracy.
+
 ## [19.0.1] - 2026-11-19
 
 ### Added

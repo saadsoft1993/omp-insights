@@ -1,9 +1,10 @@
 # omp-insights
 
 omp-insights is a **modified fork** of [omp](https://github.com/can1357/oh-my-pi) (Oh My Pi). It is not the official omp and is
-not supported by its authors. Every change is inside `packages/stats` (the `omp stats` dashboard); the agent, the CLI, the
-native code and everything else are the upstream files, unchanged. The binary and package names are still `omp` and
-`@oh-my-pi/*`, so that the code stays easy to compare with upstream.
+not supported by its authors. Every code change is inside `packages/stats` (the `omp stats` dashboard); the root `bun.lock`
+differs only for the dashboard's dependencies, and this file and `README.md` describe the fork. The agent, the CLI, the native
+code and everything else are the upstream files, unchanged. The binary and package names are still `omp` and `@oh-my-pi/*`,
+so that the code stays easy to compare with upstream.
 
 Original authors and licence: omp is by Mario Zechner (the [Pi](https://github.com/badlogic/pi-mono) project), Can Bölük and
 Stencil Labs, Inc., under the MIT licence. [`LICENSE`](LICENSE), `packages/coding-agent/THIRD-PARTY-NOTICES.txt` and the licence

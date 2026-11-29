@@ -46,6 +46,7 @@ const aggregate = (requests: number, n: number, avg: number): AggregatedStats =>
 	totalCost: 1,
 	unpricedRequests: 0,
 	totalPremiumRequests: 0,
+	totalAiuNano: null,
 	avgDuration: avg,
 	avgTtft: avg,
 	avgTokensPerSecond: avg,

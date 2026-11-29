@@ -49,6 +49,11 @@ function weighted(a: number | null, an: number, b: number | null, bn: number): n
 	return left + right ? ((a ?? 0) * left + (b ?? 0) * right) / (left + right) : null;
 }
 
+/** Sum that stays null only when neither machine reported a value. */
+function sumNullable(a: number | null | undefined, b: number | null | undefined): number | null {
+	return a == null && b == null ? null : (a ?? 0) + (b ?? 0);
+}
+
 const aggregateFields = [
 	"totalRequests",
 	"successfulRequests",
@@ -68,6 +73,7 @@ const aggregateFields = [
 ];
 function mergeAggregate<T extends AggregatedStats>(a: T, b: T): T {
 	const r = add(a, b, aggregateFields);
+	r.totalAiuNano = sumNullable(a.totalAiuNano, b.totalAiuNano);
 	r.avgDuration = weighted(a.avgDuration, a.durationN, b.avgDuration, b.durationN);
 	r.avgTtft = weighted(a.avgTtft, a.ttftN, b.avgTtft, b.ttftN);
 	r.avgTokensPerSecond = weighted(a.avgTokensPerSecond, a.tpsN, b.avgTokensPerSecond, b.tpsN);
@@ -380,6 +386,7 @@ export function mergeProviders(
 					"tpsN",
 				]),
 				models: Math.max(a.models, b.models),
+				totalAiuNano: sumNullable(a.totalAiuNano, b.totalAiuNano),
 				avgTokensPerSecond: weighted(a.avgTokensPerSecond, a.tpsN, b.avgTokensPerSecond, b.tpsN),
 			}),
 		),

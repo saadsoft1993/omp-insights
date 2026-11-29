@@ -442,25 +442,24 @@ export function DevicesRoute({ active }: DevicesRouteProps) {
 							{confirm.device.current && !(confirmAuto && confirm.device.scope === "tailnet") && (
 								<p>This is the browser you are using: it goes back to the Pair screen.</p>
 							)}
-							{confirmAuto &&
-								confirm.device.scope === "tailnet" && (
-									// The hub pairs any of the owner's Tailscale browsers that opens it without a cookie, so
-									// unpairing one only lasts until its next visit (for this browser: the reload right after).
-									<div className="ops-auto-pair" role="note">
-										<p>
-											Auto-pair is on for {confirm.device.machine.name}, so{" "}
-											{confirm.device.current
-												? "this browser is paired again straight away when the page reloads after unpairing, with a new device id."
-												: `${browserName(confirm.device.label)} is paired again automatically the next time it opens ${confirm.device.machine.name}'s dashboard.`}{" "}
-											Unpairing alone doesn&apos;t keep it out.
-										</p>
-										<p>
-											To keep it out, first turn auto-pair off on {confirm.device.machine.name}: remove{" "}
-											<code>OMP_HUB_AUTO_PAIR=1</code> from the hub's <code>.env</code> there and restart its
-											hub. Or remove the device from your Tailscale network.
-										</p>
-									</div>
-								)}
+							{confirmAuto && confirm.device.scope === "tailnet" && (
+								// The hub pairs any of the owner's Tailscale browsers that opens it without a cookie, so
+								// unpairing one only lasts until its next visit (for this browser: the reload right after).
+								<div className="ops-auto-pair" role="note">
+									<p>
+										Auto-pair is on for {confirm.device.machine.name}, so{" "}
+										{confirm.device.current
+											? "this browser is paired again straight away when the page reloads after unpairing, with a new device id."
+											: `${browserName(confirm.device.label)} is paired again automatically the next time it opens ${confirm.device.machine.name}'s dashboard.`}{" "}
+										Unpairing alone doesn&apos;t keep it out.
+									</p>
+									<p>
+										To keep it out, first turn auto-pair off on {confirm.device.machine.name}: remove{" "}
+										<code>OMP_HUB_AUTO_PAIR=1</code> from the hub's <code>.env</code> there and restart its
+										hub. Or remove the device from your Tailscale network.
+									</p>
+								</div>
+							)}
 							{confirm.device.machine.self && confirm.device.scope === "tailnet" && nodes.length > 0 && (
 								<label className="ops-check">
 									<input type="checkbox" checked={alsoNodes} onChange={() => setAlsoNodes(value => !value)} />

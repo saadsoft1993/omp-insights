@@ -16,9 +16,14 @@ afterEach(async () => {
 	}
 });
 
-async function setup(tailBytes?: number, snapshot = makeSnapshot()) {
+async function setup(
+	tailBytes?: number,
+	snapshot = makeSnapshot(),
+	configure?: (ctx: ReturnType<typeof makeHostContext>) => void,
+) {
 	installInMemoryRelay();
 	const ctx = makeHostContext(snapshot, { notices: [], participantCounts: [] });
+	configure?.(ctx);
 	const host = new CollabHost(ctx);
 	cleanups.push(() => host.stop("test done"));
 	await host.start("ws://localhost:8788");
@@ -207,4 +212,35 @@ it("always includes one oversized entry and excludes non-wire entries", async ()
 	if (!page || page.t !== "older-entries") throw new Error("missing page");
 	expect(page.start).toBe(0);
 	expect(page.entries.map(entry => entry.id)).toEqual([large.id]);
+});
+
+it("links older pages to the nearest ancestors guests receive, activeLeafId included", async () => {
+	const snapshot = makeSnapshot();
+	const base = { timestamp: "2026-09-08T00:00:00Z" };
+	const user = (id: string, parentId: string | null, extra: object = {}) =>
+		({ type: "message", id, parentId, ...base, message: { role: "user", content: id, timestamp: 0 }, ...extra }) as never;
+	snapshot.entries = [
+		user("a", null),
+		{ type: "tool_execution_start", id: "ts", parentId: "a", ...base } as never,
+		user("b", "ts", { activeLeafId: "ts" }),
+		{ type: "mode_change", id: "mc", parentId: "b", ...base } as never,
+		user("c", "mc", { activeLeafId: "mc" }),
+		user("last", "c"),
+	];
+	const held = new Map(snapshot.entries.map(entry => [entry.id, entry]));
+	const { frames, socket } = await setup(1, snapshot, ctx => {
+		(ctx.sessionManager as unknown as { getEntry: (id: string) => unknown }).getEntry = id => held.get(id);
+	});
+	socket.send({ t: "fetch-older", reqId: 77, beforeId: "last", maxBytes: 1_000_000 });
+	await waitFor(
+		() => frames.some(frame => frame.t === "older-entries" && frame.reqId === 77 && frame.final),
+		"page missing",
+	);
+	const page = frames.find(frame => frame.t === "older-entries" && frame.reqId === 77);
+	if (!page || page.t !== "older-entries") throw new Error("missing page");
+	expect(page.entries.map(entry => [entry.id, entry.parentId, entry.activeLeafId])).toEqual([
+		["a", null, undefined],
+		["b", "a", "a"],
+		["c", "b", "b"],
+	]);
 });

@@ -18,6 +18,12 @@
 - Shortcut keys are now unique; Model flow moved to `G Q`.
 - Cost totals are labelled "API-equivalent cost", and figures that count only requests tied to an account are labelled "on accounts".
 - The session watcher now syncs a written transcript within 2 seconds even while sessions keep writing; before, every new write pushed the sync back.
+## [19.4.1] - 2026-12-01
+
+### Fixed
+
+- Fixed the stats database being left without its schema when setup hit a temporary SQLite lock. Retries now finish setting up the database correctly ([#21254](https://github.com/can1357/oh-my-pi/pull/21254) by [@jerryfane](https://github.com/jerryfane)).
+
 ## [19.3.0] - 2026-11-28
 
 ### Added

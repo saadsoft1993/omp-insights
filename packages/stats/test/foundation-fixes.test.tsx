@@ -89,7 +89,9 @@ test("D16: streams stay live while idle, drop on error and recover on reconnect"
 	const start = Date.now();
 	expect(fleetLiveView(fleet, latest as never, start + 5 * 60_000).count).toBe("3/3");
 	await fire("onerror", "mini");
-	expect(fleetLiveView(fleet, latest as never, start).count).toBe("2/3");
+	// A stream that just dropped still reads as live for 10 s: the chip says nothing about a blip.
+	expect(fleetLiveView(fleet, latest as never, start).count).toBe("3/3");
+	expect(fleetLiveView(fleet, latest as never, start + 11_000).count).toBe("2/3");
 	await fire("onopen", "mini");
 	expect(fleetLiveView(fleet, latest as never, start).count).toBe("3/3");
 });
@@ -209,7 +211,12 @@ test("D24: the popover marks the selected machine; phones get short names", asyn
 	expect(shortMachineName("Ada Mac mini")).toBe("Mac mini");
 	expect(shortMachineName("Ada Server")).toBe("Server");
 	expect(shortMachineName("Ada MacBook")).toBe("MacBook");
-	setFleet(parseMachines([{ id: "server", name: "Ada Server", self: true }, { id: "other", name: "Other Mac" }]));
+	setFleet(
+		parseMachines([
+			{ id: "server", name: "Ada Server", self: true },
+			{ id: "other", name: "Other Mac" },
+		]),
+	);
 	expect(shortMachineName("Ada MacBook")).toBe("Ada MacBook");
 	setFleet(fleet);
 	expect(shortMachineName("Ada")).toBe("Ada");
@@ -438,8 +445,14 @@ test("single-machine stream backs off when refused, recovers, and goes stale fro
 	}
 });
 
-for (const protocol of ["http:", "https:"] as const) {
-	test(`All machines over ${protocol} ${protocol === "https:" ? "streams per machine" : "opens no streams and says Auto-refresh"}`, async () => {
+// Per-machine streams cost one connection each per tab, so they stay https only: loopback http polls here too.
+// (The hub's own single stream is allowed on loopback http; see hub-stream.test.tsx.)
+for (const [protocol, hostname] of [
+	["http:", "mac.tail1.ts.net"],
+	["http:", "127.0.0.1"],
+	["https:", "mac.tail1.ts.net"],
+] as const) {
+	test(`All machines over ${protocol}//${hostname} ${protocol === "https:" ? "streams per machine" : "opens no streams and says Auto-refresh"}`, async () => {
 		const { LiveChip, AUTO_REFRESH_TITLE } = await import("../src/client/app/LiveChip");
 		const urls: string[] = [];
 		class FakeSource {
@@ -454,7 +467,7 @@ for (const protocol of ["http:", "https:"] as const) {
 		}
 		const view = mount();
 		installGlobal("EventSource", FakeSource);
-		installGlobal("location", { protocol, hash: "" });
+		installGlobal("location", { protocol, hostname, hash: "" });
 		setFleet(fleet);
 		selectMachine("*");
 		await view.render(<LiveChip />);
@@ -466,6 +479,9 @@ for (const protocol of ["http:", "https:"] as const) {
 			expect(urls).toEqual([]);
 			expect(text(chip!)).toBe("Auto-refresh");
 			expect(chip?.getAttribute("title")).toBe(AUTO_REFRESH_TITLE);
+			// per-machine ingest only: the hub's own stream (lists, machine health) may be live, so the tip must not deny it
+			expect(AUTO_REFRESH_TITLE).toContain("per-machine ingest");
+			expect(AUTO_REFRESH_TITLE).not.toContain("live updates need");
 		}
 	});
 }

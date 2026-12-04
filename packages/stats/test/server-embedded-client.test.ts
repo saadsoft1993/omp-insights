@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as zlib from "node:zlib";
 import type { Subprocess } from "bun";
 
 const tempDirs: string[] = [];
@@ -9,6 +10,8 @@ const children: Array<Subprocess<"ignore", "pipe", "pipe">> = [];
 const clientFiles = {
 	"index.html": '<!doctype html><html><body><script type="module" src="/index.js"></script></body></html>',
 	"index.js": 'document.documentElement.dataset.loaded = "true";',
+	"index-abc12345.js": 'document.documentElement.dataset.hashed = "true";',
+	"index-abc12345.js.br": zlib.brotliCompressSync('document.documentElement.dataset.hashed = "true";'),
 	"styles.css": "body { color: blue; }",
 	"favicon.ico": await Bun.file(path.resolve(import.meta.dir, "../src/client/favicon.ico")).bytes(),
 };
@@ -108,4 +111,26 @@ test("embedded dashboard serves its assets and SPA routes after temporary files 
 			}
 		}),
 	);
+});
+
+test("embedded dashboard serves hashed assets forever, as Brotli on request, and 404s a removed one", async () => {
+	const { url } = await startEmbeddedDashboard();
+	const brotli = await fetch(`${url}/index-abc12345.js`, { headers: { "Accept-Encoding": "br" } });
+	expect(brotli.status).toBe(200);
+	expect(brotli.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+	expect(brotli.headers.get("content-encoding")).toBe("br");
+	expect(brotli.headers.get("vary")).toBe("Accept-Encoding");
+	expect(brotli.headers.get("content-type")).toStartWith("text/javascript");
+	// fetch undoes the encoding, so the body is the original script.
+	expect(await brotli.text()).toBe(clientFiles["index-abc12345.js"]);
+
+	const plain = await fetch(`${url}/index-abc12345.js`, { headers: { "Accept-Encoding": "gzip" } });
+	expect(plain.headers.get("content-encoding")).toBeNull();
+	expect(await plain.text()).toBe(clientFiles["index-abc12345.js"]);
+
+	const page = await fetch(url);
+	expect(page.headers.get("cache-control")).toBe("no-cache");
+
+	// A tab opened before an update asks for a chunk that is gone: that must not come back as the page.
+	expect((await fetch(`${url}/chunk-removed99.js`)).status).toBe(404);
 });

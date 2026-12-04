@@ -13,6 +13,7 @@ const row = (file: string, endedAt: number): SessionSummary => ({
 	cwd: "/x",
 	parentSession: null,
 	continuationOf: null,
+	runKind: "interactive",
 	missing: false,
 	requests: 0,
 	toolCalls: 0,

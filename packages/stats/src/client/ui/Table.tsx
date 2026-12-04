@@ -1,5 +1,6 @@
 import { ArrowDown, ArrowUp } from "lucide-react";
 import { Fragment, type ReactNode, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { MachineState } from "../app/machine-state";
 import { formatInteger } from "../data/formatters";
 import { EmptyState } from "./States";
 import "./table-std.css";
@@ -508,7 +509,7 @@ function StandardTable<T>({
 							return (
 								<Fragment key={key}>
 									{heading != null && heading.key !== previous?.key && (
-										<tr className="std-group">
+										<tr className="std-group" data-anchor="">
 											<th colSpan={span}>
 												<span>{heading.label}</span>
 												{heading.action}
@@ -516,6 +517,7 @@ function StandardTable<T>({
 										</tr>
 									)}
 									<tr
+										data-anchor=""
 										data-pinned={!!pinned?.(row)}
 										data-stale={!!stale?.(row)}
 										data-selected={selectedKey === key}
@@ -600,7 +602,7 @@ function StandardTable<T>({
 						})}
 						{emptyGroups?.map(empty => (
 							<Fragment key={`empty-group-${empty.key}`}>
-								<tr className="std-group">
+								<tr className="std-group" data-anchor="">
 									<th colSpan={span}>
 										<span>{empty.label}</span>
 									</th>
@@ -673,6 +675,7 @@ export function MachineCell({
 	reachable = true,
 	lastKnown = false,
 	since,
+	state,
 }: {
 	name: string;
 	color: string;
@@ -681,8 +684,20 @@ export function MachineCell({
 	lastKnown?: boolean;
 	/** When the machine was last reachable / last answered (ms, ISO string or Date). */
 	since?: number | string | Date | null;
+	/** The hub's health word for the machine; when given it replaces `reachable` and `lastKnown`. `quiet` shows nothing. */
+	state?: MachineState;
 }) {
-	const status = !reachable ? unreachableTitle(since) : lastKnown ? lastKnownTitle(since) : null;
+	if (state) {
+		reachable = state !== "unreachable";
+		lastKnown = state === "held" || state === "connecting";
+	}
+	const status = !reachable
+		? unreachableTitle(since)
+		: state === "connecting"
+			? "connecting"
+			: lastKnown
+				? lastKnownTitle(since)
+				: null;
 	return (
 		<span className="std-machine" title={status ? `${name}: ${status}` : undefined}>
 			<span className="std-machine-swatch" style={{ background: color }} aria-hidden="true" />

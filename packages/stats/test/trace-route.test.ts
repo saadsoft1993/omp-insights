@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import { acceptsGzip, compressApiResponse, handleApi, startServer } from "@oh-my-pi/omp-stats/server";
-import { buildSessionTrace, traceMemoKeysForTests } from "@oh-my-pi/omp-stats/trace";
+import { buildSessionTrace, ioPath, traceMemoKeysForTests } from "@oh-my-pi/omp-stats/trace";
 import type { SessionTrace, SessionTraceTrackResponse } from "@oh-my-pi/omp-stats/types";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
@@ -57,7 +57,7 @@ describe("trace routes", () => {
 		const file = await fixture("etag", children);
 		const response = await request(file);
 		const etag = response.headers.get("etag")!;
-		expect(etag).toMatch(/^"6:[\d.]+:\d+:[0-9a-f]{64}"$/);
+		expect(etag).toMatch(/^"6:\d+(\.\d+)?:\d+:[0-9a-f]{64}"$/);
 		expect((await request(file, "trace", "", { "If-None-Match": etag })).status).toBe(304);
 	}, 30_000);
 
@@ -97,12 +97,12 @@ describe("trace routes", () => {
 
 	it("shares concurrent cold builds and reads each transcript once", async () => {
 		const file = await fixture("single-flight", { Scout1: 3 });
-		const spy = spyOn(Bun, "file");
+		const spy = spyOn(fs, "open");
 		try {
 			const [a, b] = await Promise.all([buildSessionTrace(file), buildSessionTrace(file)]);
 			expect(a).toBe(b);
 			for (const transcriptPath of [file, path.join(file.slice(0, -6), "Scout1.jsonl")]) {
-				expect(spy.mock.calls.filter(call => call[0] === transcriptPath)).toHaveLength(1);
+				expect(spy.mock.calls.filter(call => call[0] === ioPath(transcriptPath))).toHaveLength(1);
 			}
 		} finally {
 			spy.mockRestore();

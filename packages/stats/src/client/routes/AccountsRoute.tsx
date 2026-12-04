@@ -36,6 +36,7 @@ import {
 } from "./ops-common";
 import { AccountFlowChart, useAccountPalette } from "./AccountRouting";
 import { AccountFlow, type FlowMode } from "./accounts/AccountFlow";
+import { UsageCutoff } from "./accounts/UsageCutoff";
 import { useHiddenSeries } from "../charts";
 import "./accounts.css";
 
@@ -885,6 +886,18 @@ export function AccountsRoute({ active, range }: AccountsRouteProps) {
 					if (!expanded.has(row.key)) return null;
 					const problems = [machine].filter(m => stateOf(row, m).state === "problem");
 					const current = connectionFor(row, connections[machine.id]);
+					const cutoffPct = current?.account.cutoffPct ?? null;
+					const badAt = cutoffPct ?? 90;
+					const limitsOffered = hubPresent && !!connections[machine.id]?.capabilities?.includes("limits");
+					const cutoffOff = !machine.ok
+						? `${machine.name} isn't reachable.`
+						: !current || typeof current.account.credentialId !== "number"
+							? "Update this machine's hub to set a cutoff."
+							: current.account.managed
+								? "Kept by the multi-auth plugin; it has no cutoff here."
+								: current.account.type === "api_key"
+									? "API keys have no usage cutoff."
+									: "";
 					return (
 						<article className="subscription" data-attention={problems.length > 0}>
 							<header>
@@ -935,35 +948,32 @@ export function AccountsRoute({ active, range }: AccountsRouteProps) {
 								<div className="subscription-quotas">
 									{row.account.quotas.map(q => {
 										const pct = q.usedFraction === null ? null : Math.round(q.usedFraction * 100);
+										const level =
+											pct !== null && pct >= badAt ? "bad" : pct !== null && pct >= 70 ? "warn" : "normal";
 										return (
 											<div key={q.limitId} title={`Updated ${formatRelativeTime(q.recordedAt)}`}>
 												<div className="subscription-quota-label">
 													<span>{q.label}</span>
-													<strong
-														data-level={
-															pct !== null && pct >= 90
-																? "bad"
-																: pct !== null && pct >= 70
-																	? "warn"
-																	: "normal"
-														}
-													>
+													<strong data-level={level}>
 														{pct === null
 															? "Unknown"
-															: `${pct}%${pct >= 90 ? " · nearly full" : pct >= 70 ? " · high" : ""}`}
+															: `${pct}%${level === "bad" ? " · nearly full" : level === "warn" ? " · high" : ""}`}
 													</strong>
 												</div>
 												<div className="subscription-track">
 													<div
-														data-level={
-															pct !== null && pct >= 90
-																? "bad"
-																: pct !== null && pct >= 70
-																	? "warn"
-																	: "normal"
-														}
+														data-level={level}
 														style={{ width: `${Math.max(0, Math.min(100, pct ?? 0))}%` }}
 													/>
+													{cutoffPct != null && (
+														<span
+															className="subscription-cutoff"
+															role="img"
+															aria-label={`Cutoff ${cutoffPct}%`}
+															title={`Cutoff ${cutoffPct}%`}
+															style={{ left: `${Math.max(0, Math.min(100, cutoffPct))}%` }}
+														/>
+													)}
 												</div>
 												<small>
 													{q.resetsAt ? `Resets ${formatRelativeTime(q.resetsAt)}` : "Reset unknown"}
@@ -974,6 +984,17 @@ export function AccountsRoute({ active, range }: AccountsRouteProps) {
 								</div>
 							) : (
 								<div className="subscription-noquota">No quota data from this provider</div>
+							)}
+							{limitsOffered && current && (
+								<UsageCutoff
+									account={current.account}
+									machine={machine.id}
+									machineName={machine.name}
+									fleet={!!fleet}
+									disabledReason={cutoffOff}
+									names={id => machines.find(m => m.id === id)?.name || id}
+									onChanged={changed}
+								/>
 							)}
 							<div>
 								<strong>

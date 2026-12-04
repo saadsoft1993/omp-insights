@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { answeredKey, markAnswered, useAnswered } from "../data/answered";
 import {
 	answerPlanReview,
 	getPlanReview,
@@ -14,11 +15,13 @@ import {
 	MAX_FEEDBACK_CHARS,
 	optionProblem,
 	PLAN_EDIT_NOTE,
+	planAnswerNotice,
 	planErrorMessage,
 	TERMINAL_SELECTION,
 	TRUNCATED_NOTICE,
 } from "../data/plan-review";
 import { type CapabilityState, isPluginTooOld, updateHubHint } from "../data/session-capabilities";
+import { TAILNET_NOTE, useListenerScope } from "../data/listener-scope";
 import { CapabilityChecking } from "./CapabilityChecking";
 import { MAX_NOTES_CHARS, NOTES_NEED_OMP, type NotesChoice, notesProblem } from "../data/session-plan-notes";
 import { Card, Modal } from "../ui";
@@ -26,6 +29,7 @@ import { type Notice, NoticeLine } from "./hub-common";
 import { PlanMarkdown } from "./PlanMarkdown";
 
 const MAX_AUTO_RETRIES = 5;
+const SENT_TEXT = "Your answer was sent; the controls stay off while the session closes the review.";
 const CLOSED_TEXT = "This plan review is closed or was replaced, so the controls are off.";
 
 /**
@@ -48,15 +52,23 @@ export function PlanReviewPanel({
 	session,
 	onChanged,
 	notes: notesControl,
+	compact = false,
 }: {
 	session: HubSession;
 	onChanged: () => void;
 	notes?: PlanNotesControl;
+	/** Inbox cards: the plan scrolls inside a bounded box. */
+	compact?: boolean;
 }) {
 	const sessionId = session.sessionId ?? "";
+	// Through Cloudflare a plan can be approved as it stands, never changed: notes and a reason are instructions.
+	const cf = useListenerScope() === "cf";
 	const machine = session.machine;
 	const listed = session.planReview ?? null;
 	const listedId = listed?.reviewId ?? null;
+	// The review that was answered stays answered while the session still lists it (a lagging poll must not bring the buttons back).
+	const answerKey = listedId ? answeredKey("plan", session.machine, session.sessionId ?? "", listedId) : null;
+	const sentHold = useAnswered(answerKey);
 	const [review, setReview] = useState<HubPlanReview | null>(null);
 	const [loadError, setLoadError] = useState<string | null>(null);
 	const [notice, setNotice] = useState<Notice | null>(null);
@@ -150,6 +162,7 @@ export function PlanReviewPanel({
 				...(activeRole ? { role: activeRole } : {}),
 			});
 			setNotes("");
+			markAnswered(answeredKey("plan", machine, sessionId, open.reviewId));
 		} catch (error) {
 			if (isPluginTooOld(error)) setNotesUnsupported(true);
 			else setNotice({ tone: "bad", text: planErrorMessage(error) });
@@ -180,7 +193,7 @@ export function PlanReviewPanel({
 		setConfirming(null);
 		setNotice(null);
 		try {
-			await answerPlanReview(
+			const answered = await answerPlanReview(
 				sessionId,
 				{
 					reviewId: open.reviewId,
@@ -191,7 +204,8 @@ export function PlanReviewPanel({
 				machine,
 			);
 			if (choice === "refine") setFeedback("");
-			setNotice({ tone: "ok", text: "Answer accepted by the session." });
+			setNotice(planAnswerNotice(answered));
+			markAnswered(answeredKey("plan", machine, sessionId, open.reviewId));
 		} catch (error) {
 			setNotice({ tone: "bad", text: planErrorMessage(error) });
 		} finally {
@@ -211,13 +225,12 @@ export function PlanReviewPanel({
 		confirming.reviewId === open.reviewId;
 	const confirmingOption = confirmingValid ? open?.options.find(o => o.id === confirming.choice) : undefined;
 	const confirmingNotes = confirming?.withNotes === true;
-	const closed = stale || review?.open === false;
+	const closed = stale || review?.open === false || sentHold;
+	const closedText = sentHold && !stale && review?.open !== false ? SENT_TEXT : CLOSED_TEXT;
 
 	const optionButton = (option: PlanOption) => {
 		if (!open) return null;
-		const problem = closed
-			? CLOSED_TEXT
-			: optionProblem(option, { truncated: open.truncated, feedback, busy, stale });
+		const problem = closed ? closedText : optionProblem(option, { truncated: open.truncated, feedback, busy, stale });
 		return (
 			<button
 				key={option.id}
@@ -234,11 +247,11 @@ export function PlanReviewPanel({
 	};
 	const notesOption = open?.options.find(o => o.id === notesChoice);
 	const notesButtonProblem = !open
-		? CLOSED_TEXT
+		? closedText
 		: notesControl?.pending
 			? "The notes of your last approval are still on their way."
 			: closed
-				? CLOSED_TEXT
+				? closedText
 				: !notesOption
 					? "The terminal does not offer that approval."
 					: (optionProblem(notesOption, { truncated: open.truncated, feedback, busy, stale }) ??
@@ -261,11 +274,17 @@ export function PlanReviewPanel({
 				</div>
 			)}
 			{!open && !loadError && !closed && <p className="micro">Loading the plan…</p>}
-			{closed && <p className="hub-warn">{CLOSED_TEXT}</p>}
+			{closed && <p className="hub-warn">{closedText}</p>}
 			{open && (
 				<>
 					<p className="micro">{PLAN_EDIT_NOTE}</p>
-					<PlanMarkdown content={open.planContent} />
+					{compact ? (
+						<div className="plan-scroll" data-anchor="">
+							<PlanMarkdown content={open.planContent} />
+						</div>
+					) : (
+						<PlanMarkdown content={open.planContent} />
+					)}
 					{open.truncated && <p className="hub-warn">{TRUNCATED_NOTICE}</p>}
 					{tiers && tiers.length > 0 && (
 						<div className="plan-field">
@@ -288,7 +307,7 @@ export function PlanReviewPanel({
 							</select>
 						</div>
 					)}
-					<div className="plan-boxes">
+					<div className="plan-boxes" data-anchor="">
 						<div className="plan-box">
 							<b>Approve</b>
 							<span className="sd-hint">Starts work in this session.</span>
@@ -296,7 +315,7 @@ export function PlanReviewPanel({
 								{open.options.filter(option => isApproval(option.id)).map(optionButton)}
 							</div>
 						</div>
-						{notesControl && (
+						{notesControl && !cf && (
 							<div className="plan-box" data-kind="notes">
 								<b>Approve with changes</b>
 								{notesControl.capability === "off" ? (
@@ -366,27 +385,35 @@ export function PlanReviewPanel({
 								)}
 							</div>
 						)}
-						<div className="plan-box">
-							<b>Reject with a reason</b>
-							<span className="sd-hint">The session revises the plan using your reason.</span>
-							<label className="micro" htmlFor={`plan-feedback-${session.instanceId}`}>
-								Feedback (required for Refine plan, up to {MAX_FEEDBACK_CHARS} characters)
-							</label>
-							<textarea
-								id={`plan-feedback-${session.instanceId}`}
-								className="input"
-								rows={3}
-								value={feedback}
-								disabled={busy || closed}
-								onChange={event => setFeedback(event.target.value)}
-							/>
-							{feedback !== "" && feedbackProblem(feedback) && (
-								<p className="micro hub-reason">{feedbackProblem(feedback)}</p>
-							)}
-							<div className="hub-actions plan-actions">
-								{open.options.filter(option => option.id === "refine").map(optionButton)}
+						{cf && (
+							<div className="plan-box">
+								<b>Change the plan</b>
+								<span className="sd-hint">{TAILNET_NOTE}</span>
 							</div>
-						</div>
+						)}
+						{!cf && (
+							<div className="plan-box">
+								<b>Reject with a reason</b>
+								<span className="sd-hint">The session revises the plan using your reason.</span>
+								<label className="micro" htmlFor={`plan-feedback-${session.instanceId}`}>
+									Feedback (required for Refine plan, up to {MAX_FEEDBACK_CHARS} characters)
+								</label>
+								<textarea
+									id={`plan-feedback-${session.instanceId}`}
+									className="input"
+									rows={3}
+									value={feedback}
+									disabled={busy || closed}
+									onChange={event => setFeedback(event.target.value)}
+								/>
+								{feedback !== "" && feedbackProblem(feedback) && (
+									<p className="micro hub-reason">{feedbackProblem(feedback)}</p>
+								)}
+								<div className="hub-actions plan-actions">
+									{open.options.filter(option => option.id === "refine").map(optionButton)}
+								</div>
+							</div>
+						)}
 						<div className="plan-box">
 							<b>Save for later</b>
 							<span className="sd-hint">

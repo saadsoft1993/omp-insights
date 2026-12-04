@@ -3,9 +3,12 @@
  * browser it hasn't paired; the first such answer switches the app to the Pair screen.
  */
 import { useSyncExternalStore } from "react";
+import { clearSavedReports } from "./saved-reports";
 
 let unpaired = false;
 let autoPair = false;
+/** The hub's words when it refused a person's browser (401 with `pairing: true`): the Pair screen then speaks to a person. */
+let personRefusal: string | null = null;
 const listeners = new Set<() => void>();
 
 function subscribe(listener: () => void): () => void {
@@ -14,10 +17,12 @@ function subscribe(listener: () => void): () => void {
 }
 
 /** Called on any 401 from the hub; `auto` is the hub's `autoPair` flag: it pairs owner page navigations itself. */
-export function markUnpaired(auto = false): void {
-	const changed = auto && !autoPair;
+export function markUnpaired(auto = false, person: string | null = null): void {
+	const changed = (auto && !autoPair) || (person !== null && person !== personRefusal);
 	autoPair ||= auto;
+	if (person !== null) personRefusal = person;
 	if (unpaired && !changed) return;
+	if (!unpaired) clearSavedReports();
 	unpaired = true;
 	for (const listener of listeners) listener();
 }
@@ -25,17 +30,27 @@ export function markUnpaired(auto = false): void {
 /** A hub 401: mark this browser unpaired, remembering whether the hub auto-pairs (its body says `autoPair`). */
 export async function noteUnauthorized(res: Response): Promise<void> {
 	let auto = false;
+	let person: string | null = null;
 	try {
 		const body = (await res.clone().json()) as unknown;
 		auto = typeof body === "object" && body !== null && "autoPair" in body && body.autoPair === true;
+		if (typeof body === "object" && body !== null && "pairing" in body && body.pairing === true) {
+			const text = "error" in body ? body.error : null;
+			person = typeof text === "string" && text !== "" ? text : "Ask the hub owner for a pairing link.";
+		}
 	} catch {
 		// Not JSON (or an unclonable response): treated as a hub that does not auto-pair.
 	}
-	markUnpaired(auto);
+	markUnpaired(auto, person);
 }
 
 export function useUnpaired(): boolean {
 	return useSyncExternalStore(subscribe, () => unpaired);
+}
+
+/** The hub's refusal of a person's browser ("This browser was paired for someone else. …"), or null for the owner's Pair screen. */
+export function usePersonRefusal(): string | null {
+	return useSyncExternalStore(subscribe, () => personRefusal);
 }
 
 /** True when the hub auto-pairs: the Pair screen then says to open the app from its icon or home link. */
@@ -47,6 +62,7 @@ export function useAutoPair(): boolean {
 export function resetPairingForTests(): void {
 	unpaired = false;
 	autoPair = false;
+	personRefusal = null;
 	for (const listener of listeners) listener();
 }
 

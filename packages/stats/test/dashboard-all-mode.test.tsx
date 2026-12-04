@@ -34,6 +34,7 @@ describe("dashboard all-machine routes", () => {
 			selectMachine("*");
 			vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
 				const url = String(input);
+				if (url.endsWith("/hub/me")) return Response.json({ owner: true });
 				if (url.endsWith("/version"))
 					return Response.json({ hub: { commit: null, dirty: false, startedAt: 0 }, ui: null });
 				if (url.endsWith("/model-flow"))
@@ -54,7 +55,7 @@ describe("dashboard all-machine routes", () => {
 					});
 				if (url.endsWith("/devices"))
 					return Response.json({ devices: [], scope: "tailnet", autoPair: false, canLink: false });
-				if (url.endsWith("/alerts")) return Response.json({ enabled: false, topic: null });
+				if (url.endsWith("/alerts")) return Response.json({ enabled: false, topicSet: false });
 				return Response.json({});
 			});
 			await view.render(<Dashboard />);
@@ -91,9 +92,11 @@ it("does not expose the legacy machine status strip", async () => {
 	setFleet(parseMachines(fleet));
 	selectMachine("*");
 	vi.spyOn(globalThis, "fetch").mockImplementation(async input =>
-		String(input).endsWith("/version")
-			? Response.json({ hub: { commit: null, dirty: false, startedAt: 0 }, ui: null })
-			: Response.json({ enabled: false, topic: null }),
+		String(input).endsWith("/hub/me")
+			? Response.json({ owner: true })
+			: String(input).endsWith("/version")
+				? Response.json({ hub: { commit: null, dirty: false, startedAt: 0 }, ui: null })
+				: Response.json({ enabled: false, topicSet: false }),
 	);
 	await view.render(<Dashboard />);
 	expect(view.container.querySelector('[aria-label="Machine status"]')).toBeNull();

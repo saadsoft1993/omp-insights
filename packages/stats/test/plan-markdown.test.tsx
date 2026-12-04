@@ -149,6 +149,51 @@ describe("plan markdown", () => {
 		}
 	});
 
+	it("counts the parse timeout from when the worker script has loaded", async () => {
+		vi.useFakeTimers();
+		try {
+			PlanWorker.autoReady = false;
+			const content = "- > ".repeat(1000);
+			const h = mount();
+			await h.render(<PlanMarkdown content={content} />);
+			const worker = PlanWorker.instances.at(-1)!;
+			await act(async () => {
+				vi.advanceTimersByTime(1500);
+			});
+			expect(h.container.textContent).not.toContain("too complex");
+			expect(h.container.querySelector(".plan-md-remainder")?.textContent).toBe(content);
+			await act(async () => {
+				worker.ready();
+				vi.advanceTimersByTime(1499);
+			});
+			expect(h.container.textContent).not.toContain("too complex");
+			await act(async () => {
+				vi.advanceTimersByTime(1);
+			});
+			expect(h.container.textContent).toContain("Shown as plain text (too complex to format)");
+			expect(worker.terminated).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("gives up on a worker script that never loads", async () => {
+		vi.useFakeTimers();
+		try {
+			PlanWorker.autoReady = false;
+			const h = mount();
+			await h.render(<PlanMarkdown content={"- > ".repeat(1000)} />);
+			const worker = PlanWorker.instances.at(-1)!;
+			await act(async () => {
+				vi.advanceTimersByTime(20000);
+			});
+			expect(h.container.textContent).toContain("Shown as plain text (too complex to format)");
+			expect(worker.terminated).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("shows plain text if the worker cannot load or the input exceeds the limit", async () => {
 		const h = mount();
 		await h.render(<PlanMarkdown content={"- > ".repeat(1000)} />);
@@ -164,19 +209,21 @@ describe("plan markdown", () => {
 	});
 
 	it("keeps the panel's plan region focusable and labelled", async () => {
-		vi.spyOn(globalThis, "fetch").mockResolvedValue(
-			new Response(
-				JSON.stringify({
-					open: true,
-					reviewId: "r",
-					title: "Plan",
-					planContent: "# Hello",
-					options: [],
-					tiers: null,
-					truncated: false,
-				}),
-				{ headers: { "Content-Type": "application/json" } },
-			),
+		// A fresh Response per call: the panel also asks `me` which listener it is on, and a body can be read once.
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			async () =>
+				new Response(
+					JSON.stringify({
+						open: true,
+						reviewId: "r",
+						title: "Plan",
+						planContent: "# Hello",
+						options: [],
+						tiers: null,
+						truncated: false,
+					}),
+					{ headers: { "Content-Type": "application/json" } },
+				),
 		);
 		const h = mount();
 		await h.render(

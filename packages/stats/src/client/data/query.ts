@@ -15,13 +15,23 @@
  *   can resolve to that same object; an unchanged reference does not re-render.
  */
 
+import { ApiError } from "../api";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { startTransition, useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { machineKey, useSelectedMachine } from "../app/machine";
 import { currentLiveVersion, useLiveVersion } from "./live";
 import { usePageActive } from "./page-active";
 import { registerPolling } from "./page-polling";
-import { cachedEntry, type Inflight, inflightRequest, loadQuery, type QueryFetcher, releaseQuery } from "./query-store";
+import { effectivePollMs, useHubStreamLive } from "./hub-stream-state";
+import {
+	cachedEntry,
+	type Inflight,
+	inflightRequest,
+	loadQuery,
+	type QueryFetcher,
+	releaseQuery,
+	subscribeQuery,
+} from "./query-store";
 
 /** Minimum spacing between live-driven refetches of one query. */
 const LIVE_REFETCH_THROTTLE_MS = 1500;
@@ -43,6 +53,24 @@ export interface QueryOptions {
 	 * for chrome and metadata (machine name, capabilities). Default true.
 	 */
 	countsAsPagePolling?: boolean;
+	/**
+	 * Refetch when the live stats version advances. Default true for machine-scoped (stats) queries and false for
+	 * `scope: "local"` ones: the hub's own data (sessions, who you are, settings) does not change with ingest, and a
+	 * refetch on every bump was a request storm. Local queries refresh by `pollMs` or `refetch`.
+	 */
+	live?: boolean;
+	/**
+	 * Consecutive failures before `error` shows over data already on screen. Default 2: one failed refresh is not news.
+	 * 1 for data whose failure changes what the page may do (the fleet manifest behind Add machine).
+	 */
+	errorAfter?: number;
+	/** The hub pushes this key's data: while the stream is live, `pollMs` becomes at least 5 minutes. */
+	streamed?: boolean;
+}
+
+/** A refusal (401 / 403) is not a blip: it shows at once. */
+function failuresBeforeError(error: Error | null, wanted = 2): number {
+	return error instanceof ApiError && (error.status === 401 || error.status === 403) ? 1 : wanted;
 }
 
 export interface QueryResult<T> {
@@ -59,7 +87,18 @@ export interface QueryResult<T> {
 	updatedAt: number | null;
 	/** It asks again by itself (`pollMs` while enabled): an error clears without Try again. */
 	polling: boolean;
+	/** Failed requests in a row for the current key (0 once one succeeds). `error` shows over data from the second. */
+	failures: number;
 	refetch: () => void;
+}
+
+/** Warm the cache for a key the user is likely to open next. No-op if cached for this version. */
+export function prefetchQuery<T>(key: readonly unknown[], fetcher: QueryFetcher<T>, version: number): void {
+	const keyString = JSON.stringify(key);
+	const entry = cachedEntry(keyString);
+	if (entry && entry.version >= version) return;
+	// Never released: a prefetch runs to completion.
+	loadQuery(keyString, currentLiveVersion(), fetcher).promise.catch(() => {});
 }
 
 export function useQuery<T>(key: readonly unknown[], fetcher: QueryFetcher<T>, options?: QueryOptions): QueryResult<T> {
@@ -67,13 +106,14 @@ export function useQuery<T>(key: readonly unknown[], fetcher: QueryFetcher<T>, o
 	const machine = options?.scope === "local" ? undefined : selected;
 	const keyString = JSON.stringify(machineKey(key, machine));
 	const enabled = options?.enabled ?? true;
-	const pollMs = options?.pollMs;
+	const streamLive = useHubStreamLive();
+	const pollMs = effectivePollMs(options?.pollMs, options?.streamed, streamLive);
 	const pageActive = usePageActive();
-	const version = useLiveVersion(enabled);
+	const version = useLiveVersion(enabled && (options?.live ?? options?.scope !== "local"));
 
 	const [, rerender] = useReducer((n: number) => n + 1, 0);
 	const [settled, recheck] = useReducer((n: number) => n + 1, 0);
-	const [error, setError] = useState<{ key: string; error: Error } | null>(null);
+	const [error, setError] = useState<{ key: string; error: Error; count: number } | null>(null);
 	const [refreshing, setRefreshing] = useState(false);
 
 	const fetcherRef = useRef(fetcher);
@@ -114,7 +154,11 @@ export function useQuery<T>(key: readonly unknown[], fetcher: QueryFetcher<T>, o
 			})
 			.catch((err: unknown) => {
 				if (keyRef.current !== targetKey || request.controller.signal.aborted) return;
-				setError({ key: targetKey, error: toError(err) });
+				setError(prev => ({
+					key: targetKey,
+					error: toError(err),
+					count: prev?.key === targetKey ? prev.count + 1 : 1,
+				}));
 			})
 			.finally(() => {
 				if (waiting.current?.request !== request) return;
@@ -151,6 +195,18 @@ export function useQuery<T>(key: readonly unknown[], fetcher: QueryFetcher<T>, o
 		return () => clearTimeout(timer);
 	}, [keyString, enabled, version, settled, run, leave]);
 
+	// A frame the hub pushed for this key: show it without asking.
+	useEffect(
+		() =>
+			subscribeQuery(keyString, () => {
+				startTransition(() => {
+					setError(null);
+					rerender();
+				});
+			}),
+		[keyString],
+	);
+
 	const countsForPage = (options?.countsAsPagePolling ?? true) && pageActive;
 	useEffect(() => {
 		if (!enabled || !pollMs) return;
@@ -158,8 +214,16 @@ export function useQuery<T>(key: readonly unknown[], fetcher: QueryFetcher<T>, o
 		const interval = setInterval(() => {
 			if (!document.hidden) run(keyRef.current);
 		}, pollMs);
+		// Timers are throttled or frozen in a hidden tab and while offline: a query that is overdue asks at once on return.
+		const catchUp = () => {
+			if (!document.hidden && Date.now() - lastFetchAt.current >= pollMs) run(keyRef.current);
+		};
+		document.addEventListener("visibilitychange", catchUp);
+		window.addEventListener("online", catchUp);
 		return () => {
 			clearInterval(interval);
+			document.removeEventListener("visibilitychange", catchUp);
+			window.removeEventListener("online", catchUp);
 			unregister();
 		};
 	}, [enabled, pollMs, run, countsForPage]);
@@ -172,10 +236,16 @@ export function useQuery<T>(key: readonly unknown[], fetcher: QueryFetcher<T>, o
 	if (lastShown.current && lastShown.current.machine !== machine) lastShown.current = null;
 	const shown = options?.retain === false && lastShown.current?.key !== keyString ? null : lastShown.current;
 	const currentError = error?.key === keyString ? error.error : null;
+	const failures = error?.key === keyString ? error.count : 0;
 
 	return {
 		data: (shown?.data as T | undefined) ?? null,
-		error: currentError,
+		// One failed refresh behind data that is on screen is not news: it shows from the second one in a row.
+		error:
+			shown?.key === keyString && failures < failuresBeforeError(currentError, options?.errorAfter)
+				? null
+				: currentError,
+		failures,
 		loading: !shown && !currentError,
 		stale: !!shown && shown.key !== keyString,
 		refreshing,

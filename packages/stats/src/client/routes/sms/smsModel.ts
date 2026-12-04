@@ -83,7 +83,6 @@ export interface MergeRequest {
 	status_via: string;
 	updated_at: string;
 	url: string;
-	description?: string;
 	links?: { url: string; key?: string; ref?: string; title?: string; status?: string }[];
 	[key: string]: unknown;
 }

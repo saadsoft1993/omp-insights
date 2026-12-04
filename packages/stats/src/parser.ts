@@ -454,6 +454,7 @@ function extractModelUsageStats(
 		agentType,
 	);
 	if (!stats) return null;
+	// Persisted payloads are outside-controlled: a missing or empty purpose still marks the row as housekeeping.
 	stats.purpose = typeof entry.purpose === "string" && entry.purpose.length > 0 ? entry.purpose : UNKNOWN_PURPOSE;
 	stats.usagePurpose = stats.purpose;
 	return stats;
@@ -585,7 +586,30 @@ function parseJsonLine(bytes: Uint8Array, start: number, end: number): SessionEn
 	}
 }
 
-function visitSessionEntriesLenient(bytes: Uint8Array, visit: (entry: SessionEntry) => void): number {
+/** What a parsed stretch of a transcript says about its own integrity. */
+export interface TranscriptCorruption {
+	/** Newline-terminated, non-blank lines that were not valid JSON. These are corruption: more writes cannot fix them. */
+	malformedLines: number;
+	/**
+	 * The stretch ends in a line with no newline that is not valid JSON yet. That is a write still in progress (or
+	 * one cut short by a crash); it is left unread and re-read once more bytes arrive, and is not counted as corrupt.
+	 */
+	incompleteTrailing: boolean;
+}
+
+function isBlank(bytes: Uint8Array, start: number, end: number): boolean {
+	for (let i = start; i < end; i++) {
+		const byte = bytes[i];
+		if (byte !== CR && byte !== 0x20 && byte !== 0x09) return false;
+	}
+	return true;
+}
+
+function visitSessionEntriesLenient(
+	bytes: Uint8Array,
+	visit: (entry: SessionEntry) => void,
+	corruption?: TranscriptCorruption,
+): number {
 	let cursor = 0;
 	let read = 0;
 
@@ -598,8 +622,10 @@ function visitSessionEntriesLenient(bytes: Uint8Array, visit: (entry: SessionEnt
 			visit(entry);
 			read = hasNewline ? newline + 1 : lineEnd;
 		} else if (hasNewline) {
+			if (corruption && !isBlank(bytes, cursor, lineEnd)) corruption.malformedLines++;
 			read = newline + 1;
 		} else {
+			if (corruption && !isBlank(bytes, cursor, lineEnd)) corruption.incompleteTrailing = true;
 			break;
 		}
 		cursor = hasNewline ? newline + 1 : lineEnd;
@@ -817,6 +843,10 @@ export interface ParseSessionResult {
 	activity?: TranscriptActivity;
 	/** The stretch began at byte 0, so `activity` describes the whole transcript rather than a tail. */
 	activityFromStart?: boolean;
+	/** Integrity of the parsed stretch; absent when the file is gone. */
+	corruption?: TranscriptCorruption;
+	/** Cumulative corruption of the whole file, set by the sync loop and stored with the cursor; null when clean. */
+	coverage?: { malformedLines: number; incompleteTrailing: boolean } | null;
 }
 
 const CHECKPOINT_BYTES = 256;
@@ -870,8 +900,9 @@ export async function parseSessionFile(
 	const callsById = new Map<string, ToolCallStats>();
 	let spotlight = new SpotlightCollector(sessionPath, folder, emptySpotlightState());
 	let replies = new ReplyTracker();
-	const activity = emptyActivity();
 	let inherited = new InheritedPrefix();
+	const activity = emptyActivity();
+	const corruption: TranscriptCorruption = { malformedLines: 0, incompleteTrailing: false };
 
 	// Reduce each entry immediately so full replays do not retain tool-output/message bodies.
 	const visit = (entry: SessionEntry): void => {
@@ -987,7 +1018,7 @@ export async function parseSessionFile(
 				currentServiceTier = scanPrefixState(bytes.subarray(0, start), prefix, replies, inherited);
 				spotlight = new SpotlightCollector(sessionPath, folder, prefix.state);
 			}
-			read = visitSessionEntriesLenient(bytes.subarray(start - readStart), visit);
+			read = visitSessionEntriesLenient(bytes.subarray(start - readStart), visit, corruption);
 			const newOffset = start + read;
 			const checkpointStart = Math.max(0, newOffset - CHECKPOINT_BYTES);
 			const previous =
@@ -1029,6 +1060,7 @@ export async function parseSessionFile(
 		reset,
 		activity,
 		activityFromStart: start === 0,
+		corruption,
 		parserState: {
 			version: 1,
 			offset: newOffset,
@@ -1065,6 +1097,18 @@ export async function listSessionFolders(): Promise<string[]> {
  */
 export const COMPRESS_SCRATCH_PREFIX = ".omp-gc-compress-";
 
+/**
+ * Run-artifact journals omp 19 writes inside a session's artifacts dir
+ * (`<project>/<ts>_<id>/changes.jsonl`). They end in `.jsonl` but are not
+ * transcripts, so scans must skip them or they show up as phantom subagents.
+ */
+const RUN_ARTIFACT_BASENAMES = new Set(["changes.jsonl", "changes.jsonl.gz"]);
+
+/** Whether `name` (a basename) is a run-artifact journal rather than a transcript. */
+export function isRunArtifactName(name: string): boolean {
+	return RUN_ARTIFACT_BASENAMES.has(name);
+}
+
 /** Whether `relativePath` (from any ancestor directory) lies inside a compress scratch directory. */
 export function isCompressScratchPath(relativePath: string): boolean {
 	return relativePath.split(/[\\/]/).some(part => part.startsWith(COMPRESS_SCRATCH_PREFIX));
@@ -1082,10 +1126,10 @@ export async function listSessionFiles(folderPath: string): Promise<string[]> {
 				e =>
 					e.isFile() &&
 					e.name.endsWith(".jsonl") &&
+					!isRunArtifactName(e.name) &&
 					!isCompressScratchPath(path.relative(folderPath, e.parentPath)),
 			)
-			.map(e => path.join(e.parentPath, e.name))
-			.sort(); // readdir order is the filesystem's (sorted on APFS, hashed on ext4); sync in name order everywhere
+			.map(e => path.join(e.parentPath, e.name));
 	} catch {
 		return [];
 	}

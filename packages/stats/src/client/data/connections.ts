@@ -13,7 +13,18 @@ export interface ConnectionAccount {
 	managed: boolean;
 	priority: number;
 	policyMatched: boolean;
+	/** Effective usage cutoff in percent; absent on a hub without the "limits" capability. */
+	cutoffPct?: number | null;
+	/** The cutoff in force if this account's own setting is cleared; null means none. Absent on older hubs. */
+	cutoffDefaultPct?: number | null;
+	cutoffSource?: "account" | "default" | "none";
+	cutoffEffect?: "routing" | "alert-only";
+	/** Why the cutoff only alerts; null when it routes traffic. */
+	cutoffReason?: CutoffReason;
+	enforce?: boolean;
 }
+
+export type CutoffReason = "single-account" | "no-policy" | "no-usage-data" | null;
 
 export interface ConnectionProvider {
 	provider: string;
@@ -26,6 +37,8 @@ export interface ConnectionsResponse {
 	machine: string;
 	providers: ConnectionProvider[];
 	login: unknown | null;
+	/** Features this machine's hub offers; "limits" means the usage cutoff controls work. */
+	capabilities?: string[];
 }
 
 export const fetchConnections = (machine?: string, signal?: AbortSignal) =>

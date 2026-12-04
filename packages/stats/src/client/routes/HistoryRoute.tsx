@@ -14,6 +14,8 @@ import {
 	historySubtitle,
 	horizonMachines,
 	isRunning,
+	isViewOnly,
+	RUN_KIND_LABELS,
 	subagentCount,
 	upsertPage,
 	visibleHistory,
@@ -24,7 +26,7 @@ import { getHistorySubagents, historyAfter, type HistorySubagent } from "../data
 import { subagentsFailure, subagentsUnavailable } from "../data/session-subagents";
 import { rangeMeta } from "../data/range";
 import { useQuery } from "../data/query";
-import type { SessionSummary, TimeRange } from "../types";
+import type { RunKind, SessionSummary, TimeRange } from "../types";
 import {
 	formatCompactDuration,
 	LabelCell,
@@ -44,15 +46,15 @@ type Props = {
 	onTranscript: (file: string, machine?: string) => void;
 	onLive: (id: string | null) => void;
 };
-type Filters = { q: string; folder: string };
+type Filters = { q: string; folder: string; kind: RunKind | "" };
 type StatusFilter = "All" | "Running" | "Ended" | "Missing file" | "Status unavailable";
 
 export function HistoryRoute(props: Props) {
-	const [filters, setFilters] = useState<Filters>({ q: "", folder: "" });
+	const [filters, setFilters] = useState<Filters>({ q: "", folder: "", kind: "" });
 	const [status, setStatus] = useState<StatusFilter>("All");
 	const selected = useSelectedMachine();
 	const clearFilters = () => {
-		setFilters({ q: "", folder: "" });
+		setFilters({ q: "", folder: "", kind: "" });
 		setStatus("All");
 	};
 	return (
@@ -102,6 +104,21 @@ export function HistoryRoute(props: Props) {
 					/>
 				</label>
 				<label>
+					Runs{" "}
+					<select
+						className="input"
+						value={filters.kind}
+						onChange={e => setFilters({ ...filters, kind: e.target.value as RunKind | "" })}
+					>
+						<option value="">All runs</option>
+						{(Object.keys(RUN_KIND_LABELS) as RunKind[]).map(kind => (
+							<option key={kind} value={kind}>
+								{RUN_KIND_LABELS[kind]}
+							</option>
+						))}
+					</select>
+				</label>
+				<label>
 					Status{" "}
 					<select className="input" value={status} onChange={e => setStatus(e.target.value as StatusFilter)}>
 						{["All", "Running", "Ended", "Missing file", "Status unavailable"].map(s => (
@@ -138,8 +155,12 @@ function HistoryList({
 	const all = selected === ALL_MACHINES;
 	const fleetInfo = useFleet();
 	const local = selected ?? "";
-	const options = { after: historyAfter(range), folder: filters.folder || undefined };
-	const key = ["history", filters.q, filters.folder, range];
+	const options = {
+		after: historyAfter(range),
+		folder: filters.folder || undefined,
+		kind: filters.kind || undefined,
+	};
+	const key = ["history", filters.q, filters.folder, filters.kind, range];
 	const single = useQuery(key, ({ signal }) => getSessions(LIMIT, filters.q, signal, selected, options), {
 		enabled: active && !all,
 		retain: false,
@@ -155,6 +176,7 @@ function HistoryList({
 		enabled: active,
 		pollMs: 5000,
 		scope: "local",
+		streamed: true,
 	});
 	const [state, setState] = useState<HistoryState>({ rows: new Map(), pages: {} });
 	const [expanded, setExpanded] = useState<string | null>(null);
@@ -278,6 +300,29 @@ function HistoryList({
 				/>
 			),
 			sort: historyName,
+		},
+		{
+			key: "kind",
+			header: "Kind",
+			kind: "text",
+			width: 110,
+			priority: 2,
+			render: r => (
+				<span title={isViewOnly(r) ? "The hub cannot control this kind of run" : undefined}>
+					{RUN_KIND_LABELS[r.runKind]}
+					{isViewOnly(r) && <span className="dim"> · View only</span>}
+				</span>
+			),
+			sort: r => r.runKind,
+		},
+		{
+			key: "parent",
+			header: "Parent",
+			kind: "text",
+			width: 110,
+			priority: 3,
+			render: r => (r.parentSession ? <span title={r.parentSession}>{r.parentSession.slice(0, 8)}</span> : "—"),
+			sort: r => r.parentSession ?? "",
 		},
 		{
 			key: "machine",

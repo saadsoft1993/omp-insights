@@ -1,6 +1,6 @@
 /** Rules for answering a plan review from the Sessions page (pure, so they are tested without a DOM). */
 import { ApiError } from "../api";
-import type { HubSession, PlanChoice, PlanOption } from "./hub";
+import type { HeldReply, HubSession, PlanApproved, PlanChoice, PlanOption } from "./hub";
 
 /** Counted in UTF-16 code units (JS string length), the same way the hub and the plugin count. */
 export const MAX_FEEDBACK_CHARS = 8000;
@@ -23,9 +23,18 @@ export function terminalWaiting(s: HubSession) {
 	return s.terminal?.waiting ?? null;
 }
 
-/** A session needs you when it asks a question, a plan review is waiting, or a dialog waits in its terminal. */
+/** How many decisions, run alerts and stuck members a crew supervisor row carries (0 for any other row). */
+export function crewAttentionCount(s: HubSession): number {
+	const summary = s.crew?.role === "supervisor" ? s.crew.summary : null;
+	return (summary?.decisions?.length ?? 0) + (summary?.alerts?.length ?? 0) + (summary?.trouble?.length ?? 0);
+}
+
+/**
+ * A session needs you when it asks a question, a plan review is waiting, a dialog waits in its terminal, or it is a
+ * crew supervisor holding a decision for you (or reporting an alert or a stuck member).
+ */
 export function needsYou(s: HubSession): boolean {
-	return Boolean(s.inputRequired) || Boolean(s.planReview) || terminalWaiting(s) !== null;
+	return Boolean(s.inputRequired) || Boolean(s.planReview) || terminalWaiting(s) !== null || crewAttentionCount(s) > 0;
 }
 
 /** execute, compact and keep start work (and take a tier); refine and save do not. */
@@ -83,4 +92,29 @@ export function planErrorMessage(error: unknown): string {
 		return error.message;
 	}
 	return error instanceof Error ? error.message : String(error);
+}
+
+/** What the plan panel says once the hub has answered. A person's approval answers with the sender note's state. */
+export function planAnswerNotice(answered: { outcome: "accepted" } | HeldReply | PlanApproved): {
+	tone: "ok" | "warn";
+	text: string;
+} {
+	if ("outcome" in answered)
+		return answered.outcome === "held"
+			? { tone: "warn", text: answered.message }
+			: { tone: "ok", text: "Answer accepted by the session." };
+	switch (answered.notes) {
+		case "sent":
+			return { tone: "ok", text: "Plan approved." };
+		case "pending":
+			return {
+				tone: "ok",
+				text: "Plan approved; the note naming who approved it goes out once the plan has started.",
+			};
+		default:
+			return {
+				tone: "warn",
+				text: `Plan approved; the note naming who approved it may not have reached the session${answered.reason ? ` (${answered.reason})` : ""}.`,
+			};
+	}
 }

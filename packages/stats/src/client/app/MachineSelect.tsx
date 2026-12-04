@@ -1,6 +1,27 @@
 import { useEffect, useRef, useState } from "react";
-import { ALL_MACHINES, selectMachine, useFleet, useFleetListProblem, useSelectedMachine } from "./machine";
+import { isLastKnown, machineAtOf, type MachineState, machineStateOf } from "./machine-state";
+import {
+	ALL_MACHINES,
+	type FleetMachine,
+	selectMachine,
+	useFleet,
+	useFleetListProblem,
+	useSelectedMachine,
+} from "./machine";
 import { MachineName } from "./MachineName";
+
+/** A machine that is only quiet (one missed try) counts as healthy: nothing in the selector changes for it. */
+function isHealthy(machine: FleetMachine): boolean {
+	const state = machineStateOf(machine);
+	return state === "fresh" || state === "quiet";
+}
+
+function stateWord(state: MachineState): string {
+	if (state === "unreachable") return "unreachable";
+	if (state === "connecting") return "connecting";
+	if (state === "held") return "last known, reconnecting";
+	return "reachable";
+}
 
 export function MachineSelect() {
 	const fleet = useFleet();
@@ -30,8 +51,8 @@ export function MachineSelect() {
 				aria-label="Machine"
 				title={`${
 					chosen
-						? `${chosen.name}: ${!chosen.ok ? "unreachable" : chosen.stale ? "last known, reconnecting" : "reachable"}`
-						: `${fleet.filter(machine => !machine.ok).length} unreachable`
+						? `${chosen.name}: ${stateWord(machineStateOf(chosen))}`
+						: `${fleet.filter(machine => machineStateOf(machine) === "unreachable").length} unreachable`
 				}${listProblem ? `. Showing the last known machines: ${listProblem}` : ""}`}
 				data-list-problem={listProblem ? "true" : undefined}
 				aria-haspopup="listbox"
@@ -46,7 +67,7 @@ export function MachineSelect() {
 			>
 				<span className="machine-dropdown-dots" aria-hidden="true">
 					{(chosen ? [chosen] : fleet).map(machine => (
-						<span key={machine.id} data-ok={machine.ok && !machine.stale} />
+						<span key={machine.id} data-ok={isHealthy(machine)} />
 					))}
 				</span>
 				{chosen ? <MachineName name={chosen.name} /> : "All machines"} <span aria-hidden="true">▾</span>
@@ -100,18 +121,20 @@ export function MachineSelect() {
 							>
 								<span className="machine-dropdown-dots" aria-hidden="true">
 									{(machine ? [machine] : fleet).map(item => (
-										<span key={item.id} data-ok={item.ok && !item.stale} />
+										<span key={item.id} data-ok={isHealthy(item)} />
 									))}
 								</span>
 								<span className="machine-dropdown-text">
 									<strong>{option.name}</strong>
 									{machine && (
 										<small>
-											{!machine.ok
+											{machineStateOf(machine) === "unreachable"
 												? "Unreachable"
-												: machine.stale
-													? `Last known${machine.staleSince ? ` as of ${new Date(machine.staleSince).toLocaleTimeString()}` : ""} · reconnecting`
-													: "Reachable"}
+												: machineStateOf(machine) === "connecting"
+													? "Connecting"
+													: isLastKnown(machineStateOf(machine))
+														? `Last known${machineAtOf(machine) ? ` as of ${new Date(machineAtOf(machine) ?? 0).toLocaleTimeString()}` : ""} · reconnecting`
+														: "Reachable"}
 											{machine.latencyMs != null ? ` · ${machine.latencyMs} ms` : ""}
 											{machine.version ? ` · ${machine.version}` : ""}
 											{machine.lastOkAt ? ` · last seen ${new Date(machine.lastOkAt).toLocaleString()}` : ""}

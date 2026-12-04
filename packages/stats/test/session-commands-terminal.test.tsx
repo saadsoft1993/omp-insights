@@ -30,6 +30,7 @@ import {
 	textProblem,
 	UNCERTAIN_MESSAGE,
 } from "../src/client/data/terminal";
+import { resetHubStreamForTests, setHubStreamPhase } from "../src/client/data/hub-stream-state";
 import { SessionCommandsPanel } from "../src/client/routes/SessionCommandsPanel";
 import { SessionsRoute } from "../src/client/routes/SessionsRoute";
 import { TerminalPanel } from "../src/client/routes/TerminalPanel";
@@ -615,6 +616,28 @@ describe("session commands panel", () => {
 		await type(h.container.querySelector("#cmd-advisor-model-inst-1"), "anthropic/claude-haiku");
 		await confirmPrimary(h);
 		expect(urlEnds(calls, "/command").at(-1)?.body).toEqual({ op: "set-advisor", args: { provider: "anthropic", id: "claude-haiku" } });
+	});
+
+	it("re-reads the session's settings when a stream frame changes the row, at most once a second, and only while the stream is live", async () => {
+		const calls = mockHub({ info: () => json(INFO) });
+		const h = mount();
+		const infoCalls = () => urlEnds(calls, "/session-info").length;
+		try {
+			await h.render(<SessionCommandsPanel session={session()} onChanged={() => {}} />);
+			await settle();
+			const first = infoCalls();
+			// Not live: the row changing asks nothing extra (the panel's own timer covers it).
+			await h.render(<SessionCommandsPanel session={{ ...session(), busy: true }} onChanged={() => {}} />);
+			await settle(1200);
+			expect(infoCalls()).toBe(first);
+			setHubStreamPhase("live");
+			await h.render(<SessionCommandsPanel session={{ ...session(), busy: false }} onChanged={() => {}} />);
+			await h.render(<SessionCommandsPanel session={{ ...session(), busy: true }} onChanged={() => {}} />);
+			await settle(1300);
+			expect(infoCalls()).toBe(first + 1);
+		} finally {
+			resetHubStreamForTests();
+		}
 	});
 
 	it("explains when advisor control is unavailable", async () => {

@@ -21,9 +21,19 @@ export function ago(timestamp: number | null | undefined, now = Date.now()): str
 	return `${Math.floor(m / 1440)}d ago`;
 }
 
+/** "under a minute", "5 min" or "2 h 10 min": a span of milliseconds, no "ago". */
+export function duration(ms: number): string {
+	const m = Math.floor(Math.max(0, ms) / 60_000);
+	if (m < 1) return "under a minute";
+	if (m < 60) return `${m} min`;
+	const h = Math.floor(m / 60);
+	const r = m % 60;
+	return r === 0 ? `${h} h` : `${h} h ${r} min`;
+}
+
 /** Inline result line for an action (start, open, test alert). */
 export interface Notice {
-	tone: "ok" | "bad";
+	tone: "ok" | "bad" | "warn";
 	text: string;
 }
 

@@ -57,9 +57,9 @@ const DAY_MS = 24 * HOUR_MS;
  * Bump when the rollup schema or fact definitions change: the tables are then
  * dropped and every hour is rebuilt from the raw tables.
  */
-// Namespaced: the fork shipped its own "4" (credential-aware, no aiu_nano) before upstream reached "4" with aiu_nano,
-// so a bare number would skip the rebuild on existing fork databases. Compared by string equality.
-const ROLLUP_VERSION = "4+insights.1";
+// Namespaced: the fork shipped its own "3" and "4" (credential-aware, no aiu_nano) before upstream reached "4" with
+// aiu_nano, so a bare number would skip the rebuild on existing fork databases. Compared by string equality.
+const ROLLUP_VERSION = "4+fork.1";
 const ROLLUP_VERSION_KEY = "rollup_version";
 /** Bump when the dirty-marking triggers change; they are then recreated in place. */
 const TRIGGER_VERSION = "4";
@@ -85,6 +85,12 @@ const REFRESH_MAX_BATCH = 64;
 // the raw read paths so both produce identical columns.
 // ---------------------------------------------------------------------------
 
+/**
+ * `purpose` (NULL on assistant messages) and `api` carry the attribution of
+ * off-transcript model calls. Both stay raw: the purpose's category and whether
+ * the api is a native judgment api are decided in TypeScript at read time, so
+ * re-cutting either needs no rebuild.
+ */
 const MESSAGE_DIMENSION_COLUMNS = [
 	"model",
 	"provider",

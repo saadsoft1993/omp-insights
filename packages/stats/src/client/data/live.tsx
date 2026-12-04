@@ -30,6 +30,8 @@ export interface LiveStatusView {
 	failures: number;
 	/** The raw reason of the last refusal (the hub's error text), for plain wording; null once open. */
 	problem: string | null;
+	/** When the open stream was lost (ms); null while open or never opened. The chip waits out a short grace before saying so. */
+	lostAt: number | null;
 	/** Ask the server to ingest new session data now. */
 	requestSync: () => void;
 }
@@ -64,6 +66,7 @@ let status: LiveStatusView = {
 	reason: null,
 	failures: 0,
 	problem: null,
+	lostAt: null,
 	requestSync,
 };
 const listeners = new Set<() => void>();
@@ -104,9 +107,11 @@ function receive(next: LiveStatus): void {
 type StreamPatch = Partial<Pick<LiveStatusView, "receivedAt" | "reason" | "failures" | "problem">>;
 
 function setConnected(connected: boolean, patch: StreamPatch = {}): void {
-	const next = { ...status, connected, ...patch };
+	const lostAt = connected ? null : status.connected ? Date.now() : status.lostAt;
+	const next = { ...status, connected, lostAt, ...patch };
 	if (
 		next.connected === status.connected &&
+		next.lostAt === status.lostAt &&
 		next.receivedAt === status.receivedAt &&
 		next.reason === status.reason &&
 		next.failures === status.failures &&
@@ -135,6 +140,7 @@ function resetStream(): void {
 		reason: null,
 		failures: 0,
 		problem: null,
+		lostAt: null,
 	};
 }
 

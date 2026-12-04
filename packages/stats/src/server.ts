@@ -1,5 +1,3 @@
-import type { Dirent } from "node:fs";
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { $, type Server } from "bun";
@@ -22,6 +20,8 @@ import {
 } from "./aggregator";
 import { initDb } from "./db";
 import { decodeEmbeddedClientArchive, hasEmbeddedClientArchive } from "./embedded-client";
+import { ensureClientDir } from "./client-publish";
+import { serveClientAsset } from "./static-assets";
 import embeddedClientArchiveTxt from "./embedded-client.generated.txt";
 import {
 	cancelFrustrationRun,
@@ -33,6 +33,7 @@ import {
 } from "./frustration";
 import { getGainDashboardStats } from "./gain-aggregator";
 import { statsLive } from "./live";
+import { buildSessionBrief, findSessionFile, SESSION_ID_RE } from "./session-brief";
 import {
 	prepareStatsPort,
 	recoverStatsPort,
@@ -44,6 +45,7 @@ import {
 import { createProxyGate, type ProxyGate, STATS_PROXY_PROOF_HEADER } from "./proxy-gate";
 import { getStatsByModel, getTimeSeries } from "./rollup";
 import { buildSpotlightDashboardJson, getSpotlightSessionContext } from "./spotlight-aggregator";
+import type { RunKind } from "./shared-types";
 import type { SessionTraceTrackResponse } from "./types";
 import {
 	buildSessionTrace,
@@ -53,8 +55,8 @@ import {
 	listSessionSubagents,
 	TRACE_ETAG_VERSION,
 	type TraceFingerprint,
-	traceEtagForFingerprint,
 	traceEtagHash,
+	traceEtagForFingerprint,
 	traceFingerprintForEtag,
 	TracePathError,
 } from "./trace";
@@ -99,71 +101,19 @@ async function getEmbeddedClientFiles(): Promise<Map<string, Blob>> {
 	return embeddedClientFilesPromise;
 }
 
-async function getLatestMtime(dir: string): Promise<number> {
-	let entries: Dirent[];
-	try {
-		entries = await fs.readdir(dir, { withFileTypes: true });
-	} catch (err) {
-		// Tolerate missing source trees (e.g. installs without the dashboard
-		// sources); the caller falls back to prebuilt assets or a clear build
-		// failure instead of crashing on the scan.
-		if (isEnoent(err)) return 0;
-		throw err;
-	}
-
-	const promises = [];
-	for (const entry of entries) {
-		const fullPath = path.join(dir, entry.name);
-		if (entry.isDirectory()) {
-			promises.push(getLatestMtime(fullPath));
-		} else if (entry.isFile()) {
-			promises.push(fs.stat(fullPath).then(stats => stats.mtimeMs));
-		}
-	}
-
-	let latest = 0;
-	await Promise.allSettled(promises).then(results => {
-		for (const result of results) {
-			if (result.status === "fulfilled") {
-				latest = Math.max(latest, result.value);
-			}
-		}
-	});
-	return latest;
-}
-
 const ensureClientBuild = async () => {
 	if (USE_EMBEDDED_CLIENT) return;
-	const indexPath = path.join(STATIC_DIR, "index.html");
-	const cssPath = path.join(STATIC_DIR, "index.css");
-	const sourceMtime = await getLatestMtime(CLIENT_DIR);
-	let shouldBuild = true;
-	try {
-		const [indexStats, cssStats] = await Promise.all([fs.stat(indexPath), fs.stat(cssPath)]);
-		if (
-			indexStats.isFile() &&
-			cssStats.isFile() &&
-			indexStats.mtimeMs >= sourceMtime &&
-			cssStats.mtimeMs >= sourceMtime
-		) {
-			shouldBuild = false;
+	await ensureClientDir(STATIC_DIR, CLIENT_DIR, async () => {
+		// The build replaces STATIC_DIR only once it is complete, so a failed one leaves the current client in place.
+		logger.debug("Building stats client");
+		const packageRoot = path.join(import.meta.dir, "..");
+		const buildResult = await $`bun run build.ts`.cwd(packageRoot).quiet().nothrow();
+		if (buildResult.exitCode !== 0) {
+			const output = buildResult.text().trim();
+			const details = output ? `\n${output}` : "";
+			throw new Error(`Failed to build stats client (exit ${buildResult.exitCode})${details}`);
 		}
-	} catch {
-		shouldBuild = true;
-	}
-
-	if (!shouldBuild) return;
-
-	await fs.rm(STATIC_DIR, { recursive: true, force: true });
-
-	logger.debug("Building stats client");
-	const packageRoot = path.join(import.meta.dir, "..");
-	const buildResult = await $`bun run build.ts`.cwd(packageRoot).quiet().nothrow();
-	if (buildResult.exitCode !== 0) {
-		const output = buildResult.text().trim();
-		const details = output ? `\n${output}` : "";
-		throw new Error(`Failed to build stats client (exit ${buildResult.exitCode})${details}`);
-	}
+	});
 };
 
 /**
@@ -414,6 +364,9 @@ export async function handleApi(req: Request): Promise<Response> {
 
 	if (path === "/api/sync") {
 		if (req.method !== "POST") return Response.json({ error: "POST required" }, { status: 405 });
+		if (req.headers.get(STATS_ACTION_HEADER) !== "1") {
+			return Response.json({ error: `${STATS_ACTION_HEADER}: 1 header required` }, { status: 403 });
+		}
 		statsLive().requestSync();
 		return Response.json(statsLive().status(), { status: 202 });
 	}
@@ -437,12 +390,18 @@ export async function handleApi(req: Request): Promise<Response> {
 		return Response.json(context);
 	}
 
+	if (path === "/api/ingest") return Response.json(statsLive().ingestStatus());
+
 	if (path === "/api/sessions") {
 		const limitParam = Number(url.searchParams.get("limit") ?? "200");
 		const limit = Number.isFinite(limitParam) && limitParam > 0 ? Math.min(500, Math.floor(limitParam)) : 200;
 		const q = url.searchParams.get("q") ?? undefined;
 		const beforeParam = url.searchParams.get("before");
 		const afterParam = url.searchParams.get("after");
+		const kind = url.searchParams.get("kind");
+		if (kind !== null && !RUN_KINDS.has(kind)) {
+			return Response.json({ error: "kind must be interactive, print, rpc or subagent" }, { status: 400 });
+		}
 		const before = beforeParam === null ? undefined : Number(beforeParam);
 		const after = afterParam === null ? undefined : Number(afterParam);
 		return Response.json(
@@ -452,6 +411,7 @@ export async function handleApi(req: Request): Promise<Response> {
 				after: after !== undefined && Number.isFinite(after) ? after : undefined,
 				version: statsLive().status().version,
 				folder: url.searchParams.get("folder") ?? undefined,
+				kind: (kind as RunKind | null) ?? undefined,
 			}),
 		);
 	}
@@ -473,7 +433,7 @@ export async function handleApi(req: Request): Promise<Response> {
 			}
 			return new Response(`[${items.join(",")}]`, { headers: { "content-type": "application/json;charset=utf-8" } });
 		} catch (err) {
-			if (err instanceof TracePathError) return Response.json({ error: err.message }, { status: 400 });
+			if (err instanceof TracePathError) return tracePathErrorResponse(err);
 			if (isEnoent(err)) return Response.json({ error: "session not found" }, { status: 404 });
 			throw err;
 		}
@@ -504,7 +464,7 @@ export async function handleApi(req: Request): Promise<Response> {
 			if (clientEtag === etag) return new Response(null, { status: 304 });
 			return Response.json(compactSessionTrace(trace), { headers: { ETag: etag } });
 		} catch (err) {
-			if (err instanceof TracePathError) return Response.json({ error: err.message }, { status: 400 });
+			if (err instanceof TracePathError) return tracePathErrorResponse(err);
 			if (isEnoent(err)) return Response.json({ error: "session not found" }, { status: 404 });
 			throw err;
 		}
@@ -523,7 +483,7 @@ export async function handleApi(req: Request): Promise<Response> {
 			if (req.headers.get("if-none-match") === etag) return new Response(null, { status: 304 });
 			return new Response(body, { headers: { "content-type": "application/json;charset=utf-8", ETag: etag } });
 		} catch (err) {
-			if (err instanceof TracePathError) return Response.json({ error: err.message }, { status: 400 });
+			if (err instanceof TracePathError) return tracePathErrorResponse(err);
 			if (isEnoent(err)) return Response.json({ error: "session not found" }, { status: 404 });
 			throw err;
 		}
@@ -538,7 +498,21 @@ export async function handleApi(req: Request): Promise<Response> {
 			if (!entry) return Response.json({ error: "entry not found" }, { status: 404 });
 			return Response.json({ entry });
 		} catch (err) {
-			if (err instanceof TracePathError) return Response.json({ error: err.message }, { status: 400 });
+			if (err instanceof TracePathError) return tracePathErrorResponse(err);
+			throw err;
+		}
+	}
+
+	if (path === "/api/session/brief") {
+		const sessionId = url.searchParams.get("sessionId") ?? "";
+		if (!SESSION_ID_RE.test(sessionId)) return Response.json({ error: "sessionId required" }, { status: 400 });
+		try {
+			const file = await findSessionFile(sessionId);
+			if (!file) return Response.json({ error: "session not found" }, { status: 404 });
+			return Response.json(await buildSessionBrief(file));
+		} catch (err) {
+			if (err instanceof TracePathError) return Response.json({ error: "session not found" }, { status: 400 });
+			if (isEnoent(err)) return Response.json({ error: "session not found" }, { status: 404 });
 			throw err;
 		}
 	}
@@ -549,34 +523,35 @@ export async function handleApi(req: Request): Promise<Response> {
 /**
  * Handle static file requests.
  */
-async function handleStatic(requestPath: string): Promise<Response> {
+async function handleStatic(requestPath: string, acceptEncoding: string | null): Promise<Response> {
 	if (USE_EMBEDDED_CLIENT) {
 		const files = await getEmbeddedClientFiles();
-		const file = files.get(requestPath.slice(1)) ?? files.get("index.html");
-		return file ? new Response(file) : new Response("Not Found", { status: 404 });
+		return serveClientAsset(requestPath, async name => files.get(name) ?? null, acceptEncoding);
 	}
-
-	const filePath = requestPath === "/" ? "/index.html" : requestPath;
-	const fullPath = path.join(STATIC_DIR, filePath);
-
-	const file = Bun.file(fullPath);
-	if (await file.exists()) {
-		return new Response(file);
-	}
-
-	// SPA fallback
-	const index = Bun.file(path.join(STATIC_DIR, "index.html"));
-	if (await index.exists()) {
-		return new Response(index);
-	}
-
-	return new Response("Not Found", { status: 404 });
+	const root = path.resolve(STATIC_DIR);
+	return serveClientAsset(
+		requestPath,
+		async name => {
+			const fullPath = path.resolve(root, name);
+			// Never read outside the client directory, whatever the request path says.
+			if (!fullPath.startsWith(root + path.sep)) return null;
+			const file = Bun.file(fullPath);
+			return (await file.exists()) ? file : null;
+		},
+		acceptEncoding,
+	);
 }
 
 /** Format a dashboard origin, including brackets required by IPv6 literals. */
 export function formatStatsDashboardUrl(hostname: string, port: number): string {
 	const urlHostname = hostname.includes(":") && !hostname.startsWith("[") ? `[${hostname}]` : hostname;
 	return `http://${urlHostname}:${port}`;
+}
+
+/** A 400 that tells the client only that the path is refused; the detail (full paths) stays in the local log. */
+function tracePathErrorResponse(err: TracePathError): Response {
+	if (err.detail) logger.warn("Refused a session path", { detail: err.detail });
+	return Response.json({ error: err.message }, { status: 400 });
 }
 
 /** Extra Host names (comma-separated) the dashboard answers to; `*.example.com` allows its subdomains. */
@@ -692,7 +667,7 @@ function createDashboardServer(port: number, hostname: string, gate?: ProxyGate)
 				if (path.startsWith("/api/")) {
 					response = await compressApiResponse(req, await handleApi(req));
 				} else {
-					response = await handleStatic(path);
+					response = await handleStatic(path, req.headers.get("accept-encoding"));
 				}
 
 				// Add the dashboard identity header to all responses.
@@ -716,18 +691,18 @@ function createDashboardServer(port: number, hostname: string, gate?: ProxyGate)
 	return server;
 }
 
+const RUN_KINDS: ReadonlySet<string> = new Set(["interactive", "print", "rpc", "subagent"]);
+
 /** Keep-alive comment cadence so proxies and the browser keep the stream open. */
 const EVENT_HEARTBEAT_MS = 15_000;
 
 /**
  * Server-sent events of {@link LiveStatus}: the current status immediately,
  * then every change (sync progress, data version bumps, indexing backlog).
- * Disconnects unsubscribe, so ingest winds down once no page is listening.
+ * Disconnects only unsubscribe: ingest runs from server bind and does not depend on a listener.
  */
 function liveEventStream(headers: Record<string, string>, signal: AbortSignal): Response {
 	const live = statsLive();
-	// Ingest starts when the first page connects, not when the server binds.
-	live.start();
 	const encoder = new TextEncoder();
 	let cleanup = () => {};
 	const stream = new ReadableStream<Uint8Array>({
@@ -815,6 +790,8 @@ export async function startServer(
 	await ensureClientBuild();
 	const register = (server: Server<undefined>): StatsServerHandle => {
 		liveServers++;
+		// Ingest starts at bind, with no page or event-stream client needed (PRD B5).
+		statsLive().start();
 		let stopped = false;
 		const boundPort = server.port ?? port;
 		const keys = port === 0 ? [`${hostname}:${boundPort}`] : [requestedKey, `${hostname}:${boundPort}`];

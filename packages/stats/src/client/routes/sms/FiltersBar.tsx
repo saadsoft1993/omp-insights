@@ -23,7 +23,9 @@ export function FiltersBar({
 	filters,
 	onChange,
 	mr,
+	subtasksLoaded,
 }: {
+	subtasksLoaded: boolean;
 	all: Issue[];
 	mrs: MergeRequest[];
 	milestones: MilestoneInfo[];
@@ -79,7 +81,8 @@ export function FiltersBar({
 									change({ levels: selected });
 								}}
 							>
-								{label(level)} ({levels[level] || 0})
+								{label(level)}
+								{level === "sub-task" && !subtasksLoaded ? "" : ` (${levels[level] || 0})`}
 							</button>
 						))}
 					</div>

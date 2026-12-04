@@ -3,15 +3,20 @@ import { installGlobal } from "./memory-dom";
 
 export class PlanWorker {
 	static instances: PlanWorker[] = [];
+	static autoReady = true;
 	onmessage: ((event: { data: unknown }) => void) | null = null;
 	onerror: (() => void) | null = null;
 	onmessageerror: (() => void) | null = null;
 	terminated = false;
+	private sendReady = PlanWorker.autoReady;
 	constructor(
 		public url: string,
 		public options: unknown,
 	) {
 		PlanWorker.instances.push(this);
+		queueMicrotask(() => {
+			if (!this.terminated && this.sendReady) this.onmessage?.({ data: { ready: true } });
+		});
 	}
 	postMessage(source: string) {
 		if (source === "a*b*".repeat(50000) || source === "- > ".repeat(1000)) return;
@@ -24,6 +29,9 @@ export class PlanWorker {
 			}
 		});
 	}
+	ready() {
+		this.onmessage?.({ data: { ready: true } });
+	}
 	terminate() {
 		this.terminated = true;
 	}
@@ -31,5 +39,6 @@ export class PlanWorker {
 
 export function installPlanWorker() {
 	PlanWorker.instances = [];
+	PlanWorker.autoReady = true;
 	installGlobal("Worker", PlanWorker);
 }

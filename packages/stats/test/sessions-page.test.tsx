@@ -3,6 +3,10 @@ import { act } from "react";
 import { ApiError } from "../src/client/api";
 import { parseMachines, resetFleetForTests, selectMachine, setFleet } from "../src/client/app/machine";
 import { HubError } from "../src/client/data/hub";
+import { resetHubStreamForTests, setHubStreamPhase } from "../src/client/data/hub-stream-state";
+import { setQueryData } from "../src/client/data/query-store";
+import { ANSWERED_HOLD_MS, answeredKey, clearAnsweredForTests, markAnswered } from "../src/client/data/answered";
+import { clearAskDraftsForTests } from "../src/client/data/ask-drafts";
 import { clearQueryCache } from "../src/client/data/query-store";
 import {
 	answerProblems,
@@ -40,7 +44,20 @@ import {
 	shortModelName,
 } from "../src/client/data/session-view";
 import { SessionsRoute } from "../src/client/routes/SessionsRoute";
-import { all, byText, click, isDisabled, mount, settle, text, type, unmount, valueOf } from "./helpers/memory-dom";
+import { crewOf, lane } from "./helpers/crew";
+import {
+	all,
+	byText,
+	click,
+	installGlobal,
+	isDisabled,
+	mount,
+	settle,
+	text,
+	type,
+	unmount,
+	valueOf,
+} from "./helpers/memory-dom";
 import { installPlanWorker } from "./helpers/plan-worker";
 
 afterEach(async () => {
@@ -48,6 +65,9 @@ afterEach(async () => {
 	vi.restoreAllMocks();
 	resetFleetForTests();
 	clearQueryCache();
+	clearAnsweredForTests();
+	clearAskDraftsForTests();
+	resetHubStreamForTests();
 });
 
 const FLEET = [
@@ -252,6 +272,8 @@ async function openDrawer(rows: unknown[], selected: string, handle?: Handler, c
 	return { h, calls };
 }
 
+const openPlanTab = (body: Element) => click(byText(body, "[role=tab]", "Plan to approve"));
+
 const posts = (calls: Call[], end: string) =>
 	calls.filter(c => c.method === "POST" && c.url.split("?")[0].endsWith(end));
 const gets = (calls: Call[], part: string) => calls.filter(c => c.method === "GET" && c.url.includes(part));
@@ -263,11 +285,7 @@ describe("live sessions table", () => {
 		const h = withMedia(mount());
 		await h.render(<SessionsRoute active selected={null} onSelect={() => {}} />);
 		await settle();
-		expect(all(h.container, "tr.std-group").map(r => text(r))).toEqual([
-			"Ada MacBook",
-			"Ada Mac mini",
-			"Ada Server",
-		]);
+		expect(all(h.container, "tr.std-group").map(r => text(r))).toEqual(["Ada MacBook", "Ada Mac mini", "Ada Server"]);
 		// A machine without sessions keeps its group, with a line saying so (D21).
 		expect(all(h.container, "tr.std-group-empty").map(r => text(r))).toEqual(["Ada Server: no live sessions"]);
 		expect(text(h.container)).toContain("$1.50");
@@ -613,6 +631,8 @@ describe("questions", () => {
 
 		await unmount();
 		clearQueryCache();
+		// A different question comes next (the mock reuses the id).
+		clearAnsweredForTests();
 		reason = "question_changed";
 		const second = await openDrawer([row("macbook", "a", { inputRequired: true })], "sess-a", call =>
 			call.url.endsWith("/ask-answer") ? json({ error: "changed", code: "changed", reason }, 409) : undefined,
@@ -680,6 +700,7 @@ describe("capability gating", () => {
 			planReview: { reviewId: "rev-1", title: "Add retry", openedAt: new Date().toISOString() },
 		};
 		const off = await openDrawer([row("macbook", "a", planned)], "sess-a", undefined, { ...CAPS, planNotes: false });
+		await openPlanTab(off.h.body);
 		expect(text(off.h.body)).toContain(updateHubHint("Ada MacBook", "planNotes"));
 		expect(off.h.body.querySelector('textarea[id^="plan-notes-"]')).toBeNull();
 		await unmount();
@@ -690,6 +711,7 @@ describe("capability gating", () => {
 				? json({ error: "update the session plugin", code: "restart_needed" }, 409)
 				: undefined,
 		);
+		await openPlanTab(old.h.body);
 		await type(old.h.body.querySelector('textarea[id^="plan-notes-"]'), "also add tests");
 		await click(byText(old.h.body, ".plan-box button", "Approve with changes"));
 		await click(byText(old.h.body, "[role=dialog] button[data-variant=primary]", "Approve with changes"));
@@ -757,8 +779,8 @@ describe("capability check timeout (D5)", () => {
 		expect(text(view.body)).toContain("Checking what Ada MacBook's hub can do…");
 		await settle(5300);
 		const failed = "Could not check what Ada MacBook's hub can do: The hub did not answer within 5 s.";
-		// The question callout and Send a message both wait on the same, single request.
-		expect(text(view.body).split(failed).length - 1).toBe(2);
+		// The summary, the question callout and Send a message all wait on the same, single request.
+		expect(text(view.body).split(failed).length - 1).toBe(3);
 		expect(seen.filter(c => c.url === "/m/macbook/api/hub/version")).toHaveLength(1);
 		expect(text(view.body)).not.toContain("Checking what");
 		answer = true;
@@ -903,7 +925,10 @@ describe("subagent expander (D7)", () => {
 		const h = withMedia(mount());
 		await h.render(<SessionsRoute active selected="sess-a" onSelect={() => {}} />);
 		await settle(40);
-		expect(text(h.container)).toContain("Ada MacBook missed its last check (last answer");
+		// The held machine says how old its last answer is, in the status line; nothing else is inserted.
+		expect(text(h.container.querySelector(".status-line") as Element)).toMatch(
+			/^Ada MacBook: last update \d+ s ago$/,
+		);
 		expect(text(h.container)).not.toContain("is unreachable");
 		expect(h.container.querySelector('[data-state="last-known"]')).not.toBeNull();
 		expect(h.container.querySelector('[data-state="unreachable"]')).toBeNull();
@@ -1107,10 +1132,7 @@ describe("Terminal tab (N14)", () => {
 				{ terminal: { available: false, waiting: null, unknown: true } },
 				"Ada MacBook's hub can't tell which herdr pane runs this session right now",
 			],
-			[
-				{ terminal: undefined },
-				"Ada MacBook's hub doesn't report terminals; update the hub there to use this tab.",
-			],
+			[{ terminal: undefined }, "Ada MacBook's hub doesn't report terminals; update the hub there to use this tab."],
 			// A hub that says why: its reason wins over the wording read from `unknown`.
 			...(
 				[
@@ -1135,7 +1157,7 @@ describe("Terminal tab (N14)", () => {
 		];
 		for (const [over, reason] of cases) {
 			const { h } = await openDrawer([row("macbook", "a", over)], "sess-a");
-			expect(tabs(h.body)).toEqual(["Session", "Terminal", "Instructions"]);
+			expect(tabs(h.body)).toEqual(["Summary", "Controls", "Terminal", "Instructions"]);
 			await click(byText(h.body, '[role="tab"]', "Terminal"));
 			expect(text(h.body)).toContain(reason);
 			// Not listed by the last scan is never read as "not in herdr".
@@ -1150,7 +1172,7 @@ describe("Terminal tab (N14)", () => {
 			[row("macbook", "a", { terminal: { available: true, waiting: null, unknown: false } })],
 			"sess-a",
 		);
-		expect(tabs(h.body)).toEqual(["Session", "Terminal", "Instructions"]);
+		expect(tabs(h.body)).toEqual(["Summary", "Controls", "Terminal", "Instructions"]);
 		await click(byText(h.body, '[role="tab"]', "Terminal"));
 		expect(text(h.body)).not.toContain("herdr pane");
 		expect(text(h.body)).not.toContain("doesn't report terminals");
@@ -1261,6 +1283,7 @@ describe("approve with notes", () => {
 				return json(status({ requestId: "x", state: "failed", reason: "control disabled" }));
 			return undefined;
 		});
+		await openPlanTab(h.body);
 		await type(h.body.querySelector('textarea[id^="plan-notes-"]'), "also add tests");
 		await click(byText(h.body, ".plan-box button", "Approve with changes"));
 		await click(byText(h.body, "[role=dialog] button[data-variant=primary]", "Approve with changes"));
@@ -1289,6 +1312,7 @@ describe("approve with notes", () => {
 			planReview: { reviewId: "rev-1", title: "Add retry", openedAt: new Date().toISOString() },
 		};
 		const opened = await openDrawer([row("mini", "a", planned)], "sess-a", handle);
+		await openPlanTab(opened.h.body);
 		await type(opened.h.body.querySelector('textarea[id^="plan-notes-"]'), "also add tests");
 		await click(byText(opened.h.body, ".plan-box button", "Approve with changes"));
 		await click(byText(opened.h.body, "[role=dialog] button[data-variant=primary]", "Approve with changes"));
@@ -1480,5 +1504,541 @@ describe("Start form", () => {
 		expect(valueOf(h.body.querySelector(".sd-start select"))).toBe("");
 		expect(all(h.body, ".sd-start select option").map(o => text(o))).toEqual(["Choose a parent", "/mini/projects"]);
 		expect(isDisabled(byText(h.body, "button", "Create and start"))).toBe(true);
+	});
+});
+
+describe("crew groups", () => {
+	const TOP = "tbody tr:not(.std-group):not(.std-group-empty):not(.std-detail)";
+	const crewRows = (
+		over: Record<string, unknown> = {},
+		lanes = [
+			lane("m1", {
+				title: "Backend developer",
+				duty: "Owns the API",
+				mr: { iid: 12, url: "https://gitlab.example/mr/12" },
+				status: {
+					state: "working",
+					note: "writing tests",
+					updatedAt: new Date(Date.now() - 5 * 60_000).toISOString(),
+				},
+			}),
+			lane("m2", { title: "QA engineer", duty: "Checks the build", state: "down" }),
+		],
+	) => [
+		row("server", "sup", {
+			sessionName: "Crew supervisor",
+			crew: crewOf("r1", "supervisor", "supervisor", {
+				summary: {
+					supervisorSessionId: "sess-sup",
+					lanes,
+					queued: [
+						{ id: "q1", title: "Docs writer", duty: "Writes the guide", blockedBy: ["m1"], notBefore: null },
+					],
+					...over,
+				},
+			}),
+		}),
+		row("server", "m1", {
+			sessionName: "Member one",
+			crew: crewOf("r1", "member", "m1", { title: "Backend developer" }),
+		}),
+		row("server", "m2", { sessionName: "Member two", crew: crewOf("r1", "member", "m2", { title: "QA engineer" }) }),
+		row("server", "plain", { sessionName: "Plain session" }),
+	];
+	const store = new Map<string, string>();
+	const fakeStorage = {
+		getItem: (k: string) => store.get(k) ?? null,
+		setItem: (k: string, v: string) => void store.set(k, v),
+	};
+	async function page(rows: unknown[], selected: string | null = null, handle?: Handler) {
+		store.clear();
+		setFleet(parseMachines(FLEET));
+		const calls = mockHub(rows, handle);
+		const h = withMedia(mount());
+		installGlobal("localStorage", fakeStorage);
+		await h.render(<SessionsRoute active selected={selected} onSelect={() => {}} />);
+		await settle(40);
+		return { h, calls };
+	}
+
+	it("nests members under an open supervisor row with the Crew pill, counts and lane details", async () => {
+		const { h } = await page(crewRows());
+		const top = all(h.container, TOP).map(r => text(r));
+		expect(top).toHaveLength(2);
+		expect(top.some(t => t.includes("Member one") || t.includes("Member two"))).toBe(false);
+		expect(top[0]).toContain("Crew supervisor");
+		expect(top[0]).toContain("Crew");
+		expect(top[0]).toContain("crew r1 · sms · 2 lanes (1 live, 1 down, 1 queued)");
+		const detail = text(h.container.querySelector("tr.std-detail") as Element);
+		for (const t of [
+			"m1",
+			"Backend developer",
+			"Owns the API",
+			"api · feat/m1",
+			"writing tests · 5m ago",
+			"!12",
+			"m2",
+			"QA engineer",
+			"Down",
+		])
+			expect(detail).toContain(t);
+		expect((h.container.querySelector('a[href="https://gitlab.example/mr/12"]') as Element).textContent).toBe("!12");
+		// A lane down turns the supervisor's dot to the warning tone.
+		expect(h.container.querySelector('tbody tr .sd-dot[data-tone="warn"]')).not.toBeNull();
+		expect(text(h.container)).toContain("3 in crews");
+	});
+
+	it("shows queued tasks, and finished lanes collapsed", async () => {
+		const lanes = [lane("m1"), lane("old", { state: "landed", finished: true, title: "Docs writer" })];
+		const { h } = await page(crewRows({}, lanes));
+		const detail = h.container.querySelector("tr.std-detail") as Element;
+		expect(text(detail)).toContain("Queued (1)");
+		expect(text(detail)).toContain("Writes the guide");
+		expect(text(detail)).toContain("after m1");
+		const finished = detail.querySelector("details.crew-finished") as Element;
+		expect(text(finished)).toContain("Finished (1)");
+		expect(finished.hasAttribute("open")).toBe(false);
+	});
+
+	it("keeps a default-open group open while another row is opened", async () => {
+		const { h } = await page(crewRows());
+		expect(h.container.querySelector('button[aria-label="Collapse server:inst-sup"]')).not.toBeNull();
+		await click(h.container.querySelector('button[aria-label="Expand server:inst-plain"]'));
+		await settle(40);
+		expect(h.container.querySelector('button[aria-label="Collapse server:inst-sup"]')).not.toBeNull();
+		expect(h.container.querySelector('button[aria-label="Collapse server:inst-plain"]')).not.toBeNull();
+		expect(all(h.container, "tr.std-detail")).toHaveLength(2);
+		// Opening a second plain row closes the first plain row only.
+		const other = row("server", "other", { sessionName: "Other plain" });
+		await unmount();
+		vi.restoreAllMocks();
+		clearQueryCache();
+		const again = await page([...crewRows(), other]);
+		await click(again.h.container.querySelector('button[aria-label="Expand server:inst-plain"]'));
+		await settle(40);
+		await click(again.h.container.querySelector('button[aria-label="Expand server:inst-other"]'));
+		await settle(40);
+		expect(again.h.container.querySelector('button[aria-label="Expand server:inst-plain"]')).not.toBeNull();
+		expect(again.h.container.querySelector('button[aria-label="Collapse server:inst-other"]')).not.toBeNull();
+		expect(again.h.container.querySelector('button[aria-label="Collapse server:inst-sup"]')).not.toBeNull();
+		expect(again.h.container.querySelector(".crew-members")).not.toBeNull();
+	});
+
+	it("remembers the user's choice for a group in localStorage", async () => {
+		const { h } = await page(crewRows());
+		await click(h.container.querySelector('button[aria-label="Collapse server:inst-sup"]'));
+		await settle(40);
+		expect(h.container.querySelector(".crew-members")).toBeNull();
+		expect(JSON.parse(store.get("sessions.crewOpen") ?? "{}")).toEqual({ "server:r1": false });
+		await unmount();
+		const again = withMedia(mount());
+		installGlobal("localStorage", fakeStorage);
+		await again.render(<SessionsRoute active selected={null} onSelect={() => {}} />);
+		await settle(40);
+		expect(again.container.querySelector(".crew-members")).toBeNull();
+		await click(again.container.querySelector('button[aria-label="Expand server:inst-sup"]'));
+		await settle(40);
+		expect(again.container.querySelector(".crew-members")).not.toBeNull();
+		expect(JSON.parse(store.get("sessions.crewOpen") ?? "{}")).toEqual({ "server:r1": true });
+	});
+
+	it("mounts the supervisor's subagents only after the Show subagents sub-toggle", async () => {
+		const { h, calls } = await page(crewRows());
+		const subagentCalls = () =>
+			calls.filter(c => c.url.includes("/api/sessions?") || c.url.includes("subagents")).length;
+		expect(subagentCalls()).toBe(0);
+		await click(byText(h.container, "button", "Show subagents"));
+		await settle(40);
+		expect(subagentCalls()).toBeGreaterThan(0);
+		expect(byText(h.container, "button", "Hide subagents")).not.toBeNull();
+	});
+
+	it("highlights the supervisor row and the lane line when a nested lane is selected, and a click opens it", async () => {
+		const picked: Array<string | null> = [];
+		setFleet(parseMachines(FLEET));
+		store.clear();
+		mockHub(crewRows());
+		const h = withMedia(mount());
+		installGlobal("localStorage", fakeStorage);
+		await h.render(<SessionsRoute active selected="sess-m1" onSelect={k => picked.push(k)} />);
+		await settle(40);
+		const selected = all(h.container, 'tbody tr[data-selected="true"]');
+		expect(selected).toHaveLength(1);
+		expect(text(selected[0])).toContain("Crew supervisor");
+		const lanes = all(h.container, 'li.crew-lane[data-selected="true"]');
+		expect(lanes).toHaveLength(1);
+		expect(text(lanes[0])).toContain("m1");
+		await click(h.container.querySelector('li.crew-lane[data-state="down"] button'));
+		expect(picked).toContain("sess-m2");
+	});
+
+	it("keeps a member that needs you at the top level and pinned, and also lists it in the group", async () => {
+		const rows = crewRows();
+		(rows[2] as Record<string, unknown>).inputRequired = true;
+		const { h } = await page(rows);
+		const pinned = all(h.container, 'tbody tr[data-pinned="true"]');
+		expect(pinned).toHaveLength(1);
+		expect(text(pinned[0])).toContain("Member two");
+		expect(text(pinned[0])).toContain("crew r1 · QA engineer");
+		expect(text(h.container.querySelector(".crew-members") as Element)).toContain("m2");
+	});
+
+	it("keeps an orphan member at the top level with a note, and drops the tab that repeats the title", async () => {
+		const rows = [
+			row("server", "m1", {
+				sessionName: "Member one",
+				herdr: { workspace: "w", tab: "m1 · Backend developer · api" },
+				crew: crewOf("r9", "member", "m1", { title: "Backend developer" }),
+			}),
+		];
+		const { h } = await page(rows);
+		expect(text(all(h.container, TOP)[0])).toContain("crew r9 · supervisor session not listed");
+		expect(text(all(h.container, TOP)[0])).not.toContain("Backend developer · api");
+	});
+
+	it("shows a member's title in its top-level sub-line when its supervisor is listed and it needs you", async () => {
+		const rows = crewRows();
+		(rows[1] as Record<string, unknown>).inputRequired = true;
+		(rows[1] as Record<string, unknown>).herdr = { workspace: "w", tab: "m1 · Backend developer · api" };
+		const { h } = await page(rows);
+		const sub = text(all(h.container, 'tbody tr[data-pinned="true"]')[0]);
+		expect(sub).toContain("crew r1 · Backend developer");
+		expect(sub).not.toContain("Backend developer · api");
+	});
+
+	it("keeps the supervisor listed and open when the filter matches a lane's title", async () => {
+		const { h } = await page(crewRows());
+		await click(h.container.querySelector('button[aria-label="Collapse server:inst-sup"]'));
+		await settle(40);
+		await type(h.container.querySelector('input[aria-label="Filter sessions"]'), "qa engineer");
+		await settle(40);
+		const top = all(h.container, TOP);
+		expect(top).toHaveLength(1);
+		expect(text(top[0])).toContain("Crew supervisor");
+		expect(text(h.container)).not.toContain("No session matches");
+		expect(h.container.querySelector(".crew-members")).not.toBeNull();
+	});
+
+	it("renders rows without crew as before", async () => {
+		const { h } = await page([row("server", "a"), row("server", "b")]);
+		expect(all(h.container, TOP)).toHaveLength(2);
+		expect(h.container.querySelector(".crew-members")).toBeNull();
+		expect(text(h.container)).not.toContain("in crews");
+		expect(text(h.container)).not.toContain("Crew");
+	});
+
+	it("renders the MR as a link only for http(s) URLs", async () => {
+		for (const [url, link] of [
+			["https://gitlab.example/mr/1", true],
+			["http://gitlab.example/mr/1", true],
+			["javascript:alert(1)", false],
+			["data:text/html,x", false],
+			["/relative/mr/1", false],
+		] as const) {
+			const { h } = await page(crewRows({}, [lane("m1", { mr: { iid: 7, url } })]));
+			expect(h.container.querySelector(".crew-lane-mr")?.textContent).toBe("!7");
+			expect(h.container.querySelector("a.crew-lane-mr") !== null).toBe(link);
+			await unmount();
+			vi.restoreAllMocks();
+			clearQueryCache();
+		}
+	});
+
+	it("shows a nested member the summary does not list, and opens it on click", async () => {
+		const picked: Array<string | null> = [];
+		setFleet(parseMachines(FLEET));
+		store.clear();
+		mockHub(crewRows({}, [lane("m2", { title: "QA engineer" })]));
+		const h = withMedia(mount());
+		installGlobal("localStorage", fakeStorage);
+		await h.render(<SessionsRoute active selected={null} onSelect={k => picked.push(k)} />);
+		await settle(40);
+		const detail = text(h.container.querySelector("tr.std-detail") as Element);
+		expect(detail).toContain("m1");
+		expect(detail).toContain("Backend developer");
+		await click(byText(h.container, "li.crew-lane button", "m1"));
+		expect(picked).toContain("sess-m1");
+	});
+});
+
+describe("question context and Summary tab", () => {
+	const LAYOUT = [
+		{ kind: "text", text: "Why this matters" },
+		{ kind: "list", ordered: false, items: ["first point", "second point"] },
+		{ kind: "table", header: ["Plan"], rows: [["fast"], ["safe"]] },
+		{ kind: "code", text: "x\n y" },
+		{ kind: "field", name: "choice" },
+	];
+	const BRIEF = {
+		available: true,
+		v: 1,
+		updatedAt: Date.now() - 30_000,
+		turn: "working",
+		now: { tool: "ask", intent: "Asking which plan", since: Date.now() - 60_000 },
+		recent: [{ tool: "bash", intent: "Run the tests", at: Date.now() - 90_000, done: true }],
+		lastMessage: { text: "I compared two approaches.", at: 1, truncated: false },
+		todo: null,
+		openAsk: {
+			askId: "ask-1",
+			intent: "Pick a plan",
+			lead: { text: "I compared two approaches.", at: 1, truncated: false },
+		},
+		partial: false,
+	};
+
+	it("parseAsk keeps a valid layout, nulls an invalid one and drops a field block naming a missing field", () => {
+		const base = { open: true, askId: "q", fields: [{ name: "x", type: "text" }] };
+		const ok = parseAsk({
+			...base,
+			layout: [
+				{ kind: "text", text: "hi" },
+				{ kind: "field", name: "x" },
+			],
+		});
+		expect(ok).toMatchObject({
+			layout: [
+				{ kind: "text", text: "hi" },
+				{ kind: "field", name: "x" },
+			],
+		});
+		expect(parseAsk({ ...base, layout: "nope" })).toMatchObject({ layout: null });
+		expect(parseAsk(base)).toMatchObject({ layout: null });
+		expect(
+			parseAsk({
+				...base,
+				layout: [
+					{ kind: "list", ordered: true, items: [1] },
+					{ kind: "html", text: "<b>" },
+				],
+			}),
+		).toMatchObject({ layout: null });
+		expect(
+			parseAsk({
+				...base,
+				layout: [
+					{ kind: "field", name: "missing" },
+					{ kind: "heading", text: "H" },
+				],
+			}),
+		).toMatchObject({ layout: [{ kind: "heading", text: "H" }] });
+	});
+
+	it("opens on Summary, keeps the facts on Controls, and shows the question's context and lead", async () => {
+		const { h, calls } = await openDrawer(
+			[row("mini", "a", { inputRequired: true })],
+			"sess-a",
+			call => {
+				if (call.url.endsWith("/ask-answer")) return json({ state: "admitted" });
+				if (call.url.endsWith("/ask")) return json({ open: true, askId: "ask-1", fields: FIELDS, layout: LAYOUT });
+				if (call.url === "/api/hub/me") return json({ owner: true });
+				if (call.url.endsWith("/brief")) return json(BRIEF);
+				return undefined;
+			},
+			{ ...CAPS, sessionBrief: true },
+		);
+		expect(byText(h.body, "[role=tab]", "Summary")?.getAttribute("aria-selected")).toBe("true");
+		const facts = h.body.querySelector('[aria-label="Session facts"]');
+		expect(facts?.closest("[hidden]")).not.toBeNull();
+		const form = h.body.querySelector(".sd-ask") as Element;
+		const shown = text(form);
+		expect(shown).toContain("Why this matters");
+		expect(shown).toContain("first point");
+		expect(shown).toContain("second point");
+		expect(shown).toContain("safe");
+		expect(form.querySelector("pre.sd-qcode")?.textContent).toBe("x\n y");
+		expect(text(h.body)).toContain("Pick a plan");
+		expect(text(h.body)).toContain("The agent's message before asking");
+		expect(text(h.body)).toContain("I compared two approaches.");
+		expect(text(h.body)).toContain("Waiting for your answer");
+		expect(gets(calls, "/brief")[0].url).toBe("/m/mini/api/hub/sessions/sess-a/brief");
+		await click(all(form, 'input[type="radio"]')[1]);
+		await type(form.querySelector("textarea"), "safer");
+		await press(byText(form, "button", "Send answer"));
+		await settle();
+		expect(posts(calls, "/ask-answer")).toHaveLength(1);
+	});
+
+	it("renders no HTML from the question's context", async () => {
+		const { h } = await openDrawer([row("mini", "a", { inputRequired: true })], "sess-a", call =>
+			call.url.endsWith("/ask")
+				? json({
+						open: true,
+						askId: "ask-1",
+						fields: FIELDS,
+						layout: [{ kind: "text", text: "<img src=x onerror=alert(1)>" }],
+					})
+				: undefined,
+		);
+		expect(h.body.querySelector(".sd-ask img")).toBeNull();
+		expect(text(h.body)).toContain("<img src=x onerror=alert(1)>");
+	});
+});
+
+describe("status cues and stable rows (G2, D1, D2)", () => {
+	const listWith = (macbook: Record<string, unknown>, rows: unknown[]) =>
+		mockHub(rows, call =>
+			call.url === "/api/hub/sessions"
+				? json({
+						sessions: rows,
+						machines: [
+							{ id: "server", name: "Ada Server", ok: true, state: "fresh" },
+							{ id: "macbook", name: "Ada MacBook", ok: true, ...macbook },
+							{ id: "mini", name: "Ada Mac mini", ok: true, state: "fresh" },
+						],
+						now: Date.now(),
+					})
+				: undefined,
+		);
+	const statusLine = (h: ReturnType<typeof mount>) => h.container.querySelector(".status-line") as Element;
+
+	it("a machine that is only quiet shows no cue anywhere; the status line is in place and empty", async () => {
+		setFleet(parseMachines(FLEET));
+		listWith({ state: "quiet", at: Date.now() - 9000 }, [row("macbook", "a", { busy: true })]);
+		const h = withMedia(mount());
+		await h.render(<SessionsRoute active selected={null} onSelect={() => {}} />);
+		await settle(40);
+		expect(statusLine(h)).not.toBeNull();
+		expect(text(statusLine(h))).toBe("");
+		expect(h.container.querySelector('[data-state="last-known"], [data-state="unreachable"]')).toBeNull();
+		expect(text(h.container)).not.toContain("last known");
+		expect(text(h.container)).not.toContain("unreachable");
+		expect(text(h.container)).toContain("1 working");
+	});
+
+	it("a held machine keeps its rows' real label and its pin; the cue is the status line's, nothing is inserted", async () => {
+		setFleet(parseMachines(FLEET));
+		const rows = [
+			row("macbook", "a", { busy: true, stale: true }),
+			row("macbook", "b", { inputRequired: true, stale: true }),
+		];
+		listWith({ state: "held", at: Date.now() - 20_000 }, rows);
+		const h = withMedia(mount());
+		await h.render(<SessionsRoute active selected={null} onSelect={() => {}} />);
+		await settle(40);
+		expect(text(statusLine(h))).toMatch(/^Ada MacBook: last update \d+ s ago$/);
+		const labels = all(h.container, 'td[data-kind="status"]').map(td => text(td));
+		expect(labels).toEqual(["Needs you", "Working"]);
+		expect(text(h.container)).not.toContain("Last known");
+		expect(all(h.container, "tr[data-pinned='true']")).toHaveLength(1);
+		// The waiting panel stays mounted for the held machine.
+		expect(text(h.container)).toContain("Waiting for you");
+		// The status line is the same element before and after a cue appears: it never moves the table.
+		const table = h.container.querySelector(".table--std");
+		expect(statusLine(h).nextElementSibling === table || statusLine(h).nextElementSibling?.contains(table)).toBe(
+			true,
+		);
+	});
+
+	it("an unreachable machine says so in the status line, in the bad tone, and its rows read Last known", async () => {
+		setFleet(parseMachines(FLEET));
+		listWith({ ok: false, state: "unreachable", at: Date.now() - 120_000 }, [row("macbook", "a", { stale: true })]);
+		const h = withMedia(mount());
+		await h.render(<SessionsRoute active selected={null} onSelect={() => {}} />);
+		await settle(40);
+		expect(text(statusLine(h))).toContain("Ada MacBook is unreachable since");
+		expect(statusLine(h).getAttribute("data-tone")).toBe("bad");
+		expect(all(h.container, 'td[data-kind="status"]').map(td => text(td))).toEqual(["Last known"]);
+	});
+
+	it("a machine the hub is still connecting to says connecting", async () => {
+		setFleet(parseMachines(FLEET));
+		listWith({ state: "connecting", stale: true }, [row("mini", "a")]);
+		const h = withMedia(mount());
+		await h.render(<SessionsRoute active selected={null} onSelect={() => {}} />);
+		await settle(40);
+		expect(text(statusLine(h))).toBe("Ada MacBook: connecting");
+	});
+
+	it("an older hub (no state) is read from ok and stale as before", async () => {
+		setFleet(parseMachines(FLEET));
+		listWith({ stale: true, staleSince: Date.now() - 30_000 }, [row("macbook", "a", { stale: true })]);
+		const h = withMedia(mount());
+		await h.render(<SessionsRoute active selected={null} onSelect={() => {}} />);
+		await settle(40);
+		expect(text(statusLine(h))).toMatch(/^Ada MacBook: last update/);
+	});
+});
+
+describe("stream-driven drawer (Phase 2 fixes)", () => {
+	const payload = (rows: unknown[], now: number) => ({
+		sessions: rows,
+		machines: FLEET.map(m => ({ id: m.id, name: m.name, ok: true, state: "fresh" })),
+		now,
+	});
+	const push = (rows: unknown[], now: number) =>
+		act(async () => {
+			setQueryData(JSON.stringify(["hub-sessions"]), payload(rows, now));
+		});
+
+	it("a frame that changes the selected row asks for its question again, throttled; a new question replaces the form, the same one keeps what was typed", async () => {
+		let askId = "ask-A";
+		const start = Date.now();
+		const { h, calls } = await openDrawer([row("mini", "a", { inputRequired: true })], "sess-a", call =>
+			call.url.endsWith("/ask") ? json({ open: true, askId, fields: FIELDS }) : undefined,
+		);
+		setHubStreamPhase("live");
+		const asks = () => gets(calls, "/ask").filter(c => c.url.endsWith("/ask")).length;
+		const before = asks();
+		const note = () => (h.body.querySelector(".sd-ask") as Element).querySelector("textarea");
+		await type(note(), "draft one");
+		// Same question, the row changed (the session got busy): asked again, and the typed text stays.
+		await push([row("mini", "a", { inputRequired: true, busy: true })], start + 1000);
+		await settle(1200);
+		// Each panel that draws the question asks once.
+		const perFrame = asks() - before;
+		expect(perFrame).toBeGreaterThanOrEqual(1);
+		expect(valueOf(note())).toBe("draft one");
+		// A different question while mounted: the form is the new one, empty.
+		askId = "ask-B";
+		await push([row("mini", "a", { inputRequired: true, busy: false })], start + 2000);
+		await settle(1200);
+		expect(asks()).toBe(before + 2 * perFrame);
+		expect(valueOf(note())).toBe("");
+	});
+
+	it("two frames within a second ask once", async () => {
+		const start = Date.now();
+		const { h, calls } = await openDrawer([row("mini", "a", { inputRequired: true })], "sess-a");
+		setHubStreamPhase("live");
+		const asks = () => gets(calls, "/ask").filter(c => c.url.endsWith("/ask")).length;
+		const before = asks();
+		await push([row("mini", "a", { inputRequired: true, busy: true })], start + 1000);
+		await settle(1200);
+		const perFrame = asks() - before;
+		expect(perFrame).toBeGreaterThanOrEqual(1);
+		await push([row("mini", "a", { inputRequired: true, busy: false })], start + 2000);
+		await push([row("mini", "a", { inputRequired: true, busy: true })], start + 2100);
+		await settle(1300);
+		expect(asks()).toBe(before + 2 * perFrame);
+		expect(h.body.querySelector(".sd-ask")).not.toBeNull();
+	});
+
+	it("the form comes back with what was typed once the sent hold ends, if the session still lists the question", async () => {
+		const { h } = await openDrawer([row("mini", "a", { inputRequired: true })], "sess-a");
+		const note = () => (h.body.querySelector(".sd-ask") as Element).querySelector("textarea");
+		await type(note(), "kept text");
+		// Answered 9.7 s ago: the hold has 0.3 s left.
+		await act(async () => {
+			markAnswered(answeredKey("ask", "mini", "sess-a", "ask-1"), Date.now() - ANSWERED_HOLD_MS + 300);
+		});
+		expect(isDisabled(byText(h.body, "button", "Send answer"))).toBe(true);
+		await settle(500);
+		expect(isDisabled(byText(h.body, "button", "Send answer"))).toBe(false);
+		expect(valueOf(note())).toBe("kept text");
+	});
+
+	it("the drawer's blocks are scroll anchors", async () => {
+		const { h } = await openDrawer([row("mini", "a", { inputRequired: true })], "sess-a");
+		expect(h.body.querySelectorAll(".drawer-body [data-anchor]").length).toBeGreaterThan(0);
+		expect(h.body.querySelector(".sd-ask")?.hasAttribute("data-anchor")).toBe(true);
+	});
+
+	it("once answered in one panel, another panel for the same question is off at once", async () => {
+		const { h } = await openDrawer([row("mini", "a", { inputRequired: true })], "sess-a");
+		expect(isDisabled(byText(h.body, "button", "Send answer"))).toBe(false);
+		await act(async () => {
+			markAnswered(answeredKey("ask", "mini", "sess-a", "ask-1"));
+		});
+		expect(isDisabled(byText(h.body, "button", "Send answer"))).toBe(true);
 	});
 });

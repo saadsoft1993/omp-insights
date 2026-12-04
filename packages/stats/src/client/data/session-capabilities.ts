@@ -14,6 +14,8 @@ const CAPABILITY_ACTION: Record<HubCapability, string> = {
 	sessionGoal: "see the goal's objective",
 	sessionInstructions: "list the session's instruction files",
 	liveCost: "show cost so far and last activity",
+	sessionBrief: "show what the session is doing",
+	hubStream: "update the lists live",
 };
 
 /** The hub's capability state: `unknown` while its version is loading or could not be read. */

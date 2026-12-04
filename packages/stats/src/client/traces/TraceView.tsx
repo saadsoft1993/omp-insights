@@ -92,7 +92,7 @@ function TrackSpansLoader({
 	const query = useQuery<SessionTraceTrackResponse>(
 		["trace-track", file, trackId, machine],
 		({ signal }, previous) => getSessionTraceTrack(file, trackId, signal, previous, machine),
-		{ enabled: active, retain: false },
+		{ enabled: active, retain: false, errorAfter: 1 },
 	);
 	// Reported on every answer, so a recovery after a failed refresh (even an unchanged 304) clears the mark.
 	useEffect(() => {

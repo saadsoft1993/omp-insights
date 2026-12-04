@@ -2,6 +2,8 @@
 import { vi } from "bun:test";
 import { parseHTML } from "@oh-my-pi/pi-utils/dom";
 import { act } from "react";
+import { clearAnsweredForTests } from "../../src/client/data/answered";
+import { clearAskDraftsForTests } from "../../src/client/data/ask-drafts";
 import { createRoot, type Root } from "react-dom/client";
 import type { ReactNode } from "react";
 
@@ -98,6 +100,9 @@ export async function unmount(): Promise<void> {
 		else Reflect.deleteProperty(globalThis, name);
 	}
 	originalGlobals.clear();
+	// Per-page module stores (sent holds, drafts) must not carry one test's answers into the next.
+	clearAnsweredForTests();
+	clearAskDraftsForTests();
 }
 
 /** Let pending promises and timers (up to `ms`) run inside `act`. */

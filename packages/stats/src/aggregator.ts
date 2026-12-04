@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getAgentDbPath, getSessionsDir, getStatsDbPath, isRecord, logger, workerHostEntry } from "@oh-my-pi/pi-utils";
+import { getAgentDbPath, getSessionsDir, getStatsDbPath, isRecord, workerHostEntry } from "@oh-my-pi/pi-utils";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { buildAccountFlow, buildAccountStats, RECENT_WINDOW_MS, readAgentAccountData, routingSince } from "./accounts";
 import {
@@ -51,6 +51,7 @@ import {
 	getUsageAttribution,
 	type RangeWindow,
 } from "./rollup";
+import { clearParseFailure, recordCorruption, recordParseFailure, restoreCoverage } from "./ingest-coverage";
 import { spotlightRowCount } from "./spotlight-ingest";
 import type { SyncWorkerRequest, SyncWorkerResponse } from "./sync-worker";
 import { readSessionMetadata } from "./trace";
@@ -328,6 +329,8 @@ async function syncAllSessionsLocked(
 	let pending: ParsedSession[] = [];
 	let pendingRows = 0;
 	let failed = false;
+	/** Set when spawning a worker throws, so it is not mistaken for a parse failure of the file that needed it. */
+	let workerStartError: unknown;
 	let metadataStart = 0;
 	let metadataEnd = 0;
 	let metadata: Promise<{ fileStats?: fs.Stats; stored?: FileOffset }[]> = Promise.resolve([]);
@@ -414,6 +417,8 @@ async function syncAllSessionsLocked(
 			stored.parserState.size === fileStats.size &&
 			matchesSessionFile(stored.parserState, fileStats)
 		) {
+			// Unchanged since the cursor was written, so what it recorded about the file still holds.
+			restoreCoverage(files[index], stored.coverage);
 			return null;
 		}
 
@@ -424,16 +429,21 @@ async function syncAllSessionsLocked(
 		try {
 			result = await parse(sessionFile, fromOffset, stored?.parserState, replayFile);
 		} catch (error) {
-			// One transcript the OS refuses to read (antivirus lock, permissions) must not fail the whole history.
-			if (!(error instanceof Error && "code" in error && typeof error.code === "string")) throw error;
+			// A worker that cannot start is not this file's fault and must fail the sync.
+			if (error === workerStartError) throw error;
+			// One unreadable transcript must not stop the rest from being recorded; Coverage lists it.
 			deferReplay(sessionFile, stored);
-			logger.warn("Skipping unreadable session file in stats sync", {
-				sessionFile,
-				code: error.code,
-				error: error.message,
-			});
+			recordParseFailure(sessionFile, error);
 			return null;
 		}
+		if (result.corruption) {
+			result.coverage = recordCorruption(
+				sessionFile,
+				result.corruption,
+				result.activityFromStart === true,
+				stored?.coverage,
+			);
+		} else clearParseFailure(sessionFile);
 		if (!result.parserState) deferReplay(sessionFile, stored);
 		if (unknownIdentity && result.parserState) result.reset = true;
 		return {
@@ -505,7 +515,12 @@ async function syncAllSessionsLocked(
 				if (idx >= files.length) return;
 				const parsed = await prepareFile(idx, (file, fromOffset, parserState, replay) => {
 					if (!handle) {
-						handle = spawnWorker();
+						try {
+							handle = spawnWorker();
+						} catch (error) {
+							workerStartError = error;
+							throw error;
+						}
 						handles.push(handle);
 					}
 					return dispatch(handle, { sessionFile: file, fromOffset, parserState, replay });

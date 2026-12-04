@@ -1,9 +1,58 @@
 import { useState } from "react";
+import { useQuery } from "../../data/query";
 import { Modal, Segmented, Table, type Column } from "../../ui";
 import { PlanMarkdown } from "../PlanMarkdown";
+import { getSmsPart } from "./parts";
 import { MR_STAGES, mrStatusCounts, type MergeRequest } from "./smsModel";
 const label = (s: string) => s.replaceAll("-", " ").replace(/\b\w/g, c => c.toUpperCase());
-export function MrsView({ items, tab, setTab }: { items: MergeRequest[]; tab: string; setTab: (tab: string) => void }) {
+type Descriptions = Record<string, { description: string; description_cut: boolean }>;
+function MrDescription({
+	id,
+	syncedAt,
+	generation,
+	refreshReport,
+	live,
+}: {
+	id: number;
+	syncedAt: string;
+	generation?: string;
+	refreshReport: () => void;
+	live: boolean;
+}) {
+	const part = `mr-desc-${(id % 16).toString(16)}`;
+	const query = useQuery(
+		["hub-report", "sms", part, syncedAt, generation],
+		({ signal }) => getSmsPart<Descriptions>(part, signal, generation, refreshReport),
+		{ enabled: live, scope: "local", live: false, retain: false },
+	);
+	if (!live) return <p>Description loads once the latest report is in.</p>;
+	if (query.error) return <p role="alert">{query.error.message}</p>;
+	if (!query.data) return <p>Loading description…</p>;
+	const d = query.data[String(id)];
+	return (
+		<>
+			<PlanMarkdown content={d?.description || "No description."} />
+			{!!d?.description_cut && <p>Cut at 20,000 characters; the full text is in GitLab.</p>}
+		</>
+	);
+}
+export function MrsView({
+	items,
+	tab,
+	setTab,
+	syncedAt,
+	generation,
+	refreshReport,
+	live,
+}: {
+	items: MergeRequest[];
+	tab: string;
+	setTab: (tab: string) => void;
+	syncedAt: string;
+	generation?: string;
+	refreshReport: () => void;
+	live: boolean;
+}) {
 	const [selected, setSelected] = useState<MergeRequest | null>(null);
 	const counts = mrStatusCounts(items);
 	const chosen = tab === "all" || MR_STAGES.includes(tab as (typeof MR_STAGES)[number]) ? tab : "all";
@@ -126,8 +175,13 @@ export function MrsView({ items, tab, setTab }: { items: MergeRequest[]; tab: st
 							<p>No linked issues.</p>
 						)}
 						<h3>Description</h3>
-						<PlanMarkdown content={selected.description || "No description."} />
-						{!!selected.description_cut && <p>Cut at 20,000 characters; the full text is in GitLab.</p>}
+						<MrDescription
+							id={selected.id}
+							syncedAt={syncedAt}
+							generation={generation}
+							refreshReport={refreshReport}
+							live={live}
+						/>
 					</>
 				)}
 			</Modal>

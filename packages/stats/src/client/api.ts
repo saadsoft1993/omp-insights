@@ -1,5 +1,6 @@
 import { machinePath } from "./app/machine";
 import { noteUnauthorized } from "./data/pairing";
+import { normalizeGain, normalizeOverview } from "./data/payload-compat";
 import { fetchRetrying } from "./data/restart-retry";
 import type {
 	AccountDashboardStats,
@@ -18,6 +19,7 @@ import type {
 	ProviderDashboardStats,
 	ProviderWindowStats,
 	RequestDetails,
+	RunKind,
 	SessionSummary,
 	SessionTrace,
 	SessionTraceTrackResponse,
@@ -102,11 +104,13 @@ export async function getOverviewStats(
 	signal: AbortSignal | undefined,
 	machine: string | undefined,
 ): Promise<OverviewStats> {
-	return fetchJson<OverviewStats>(
-		`${machinePath(LOCAL_API_BASE, machine)}/stats/overview?range=${encodeURIComponent(range)}`,
-		{
-			signal,
-		},
+	return normalizeOverview(
+		await fetchJson<OverviewStats>(
+			`${machinePath(LOCAL_API_BASE, machine)}/stats/overview?range=${encodeURIComponent(range)}`,
+			{
+				signal,
+			},
+		),
 	);
 }
 
@@ -255,7 +259,9 @@ export async function getGainDashboardStats(
 ): Promise<GainDashboardStats> {
 	const params = new URLSearchParams({ range });
 	if (project) params.set("project", project);
-	return fetchJson<GainDashboardStats>(`${machinePath(LOCAL_API_BASE, machine)}/stats/gain?${params}`, { signal });
+	return normalizeGain(
+		await fetchJson<GainDashboardStats>(`${machinePath(LOCAL_API_BASE, machine)}/stats/gain?${params}`, { signal }),
+	);
 }
 
 export async function getSpotlightDashboardStats(
@@ -363,7 +369,7 @@ export async function getSessions(
 	q: string | undefined,
 	signal: AbortSignal | undefined,
 	machine: string | undefined,
-	options?: { before?: number; beforeFile?: string; after?: number; folder?: string },
+	options?: { before?: number; beforeFile?: string; after?: number; folder?: string; kind?: RunKind },
 ): Promise<SessionSummary[]> {
 	const params = new URLSearchParams({ limit: String(limit) });
 	if (q) params.set("q", q);
@@ -371,6 +377,7 @@ export async function getSessions(
 	if (options?.beforeFile) params.set("beforeFile", options.beforeFile);
 	if (options?.after !== undefined) params.set("after", String(options.after));
 	if (options?.folder) params.set("folder", options.folder);
+	if (options?.kind) params.set("kind", options.kind);
 	return fetchJson<SessionSummary[]>(`${machinePath(LOCAL_API_BASE, machine)}/sessions?${params}`, { signal });
 }
 

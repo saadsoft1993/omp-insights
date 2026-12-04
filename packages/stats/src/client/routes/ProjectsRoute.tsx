@@ -41,13 +41,15 @@ import "./projects.css";
 export interface ProjectsRouteProps {
 	active: boolean;
 	range: TimeRange;
+	/** Folder to show (from `#/projects?project=<path>`, the Digest page's project links); it fills the search box. */
+	project?: string;
 }
 
 /** Rows rendered before "Show all": keeps the first paint cheap with tens of thousands of folders. */
 const TABLE_LIMIT = 100;
 const TOP_LIMIT = 8;
 
-export function ProjectsRoute({ active, range }: ProjectsRouteProps) {
+export function ProjectsRoute({ active, range, project }: ProjectsRouteProps) {
 	const hubPresent = useHubPresent();
 	const allMachines = useSelectedMachine() === ALL_MACHINES;
 	const single = useQuery(["projects", range], ({ signal }) => getFolderStats(range, signal, concreteMachine()), {
@@ -68,7 +70,12 @@ export function ProjectsRoute({ active, range }: ProjectsRouteProps) {
 		{ enabled: active && allMachines && hubPresent },
 	);
 	const folders = allMachines ? fleetQueryView(single, fleet) : single;
-	const [search, setSearch] = useState("");
+	const [search, setSearch] = useState(project ?? "");
+	const [shownProject, setShownProject] = useState(project);
+	if (project !== shownProject) {
+		setShownProject(project);
+		setSearch(project ?? "");
+	}
 	// Benchmarks and scratch sessions can leave tens of thousands of one-off temp folders; hide them by default.
 	const [hideTemporary, setHideTemporary] = useState(true);
 	const query = useDeferredValue(search.trim().toLowerCase());

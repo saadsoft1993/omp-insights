@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from "react";
+import { effectivePollMs, useHubStreamLive } from "./hub-stream-state";
+import { createOrderGate } from "./query-store";
 import { detectFleet, getFleet, machineKey, useFleet } from "../app/machine";
+import { isLastKnown, machineStateOf } from "../app/machine-state";
 import { usePageActive } from "./page-active";
 import { registerPolling } from "./page-polling";
 
@@ -16,6 +19,8 @@ export interface FleetQueryMachine {
 	outdated: boolean;
 	/** The hub is serving this machine's last good answer during its grace period (the fleet list's `stale`). */
 	lastKnown: boolean;
+	/** The hub just started and has no answer from this machine yet (state `connecting`). */
+	connecting?: boolean;
 }
 export interface FleetQueryResult<T> {
 	data: T | null;
@@ -44,6 +49,12 @@ export function resetFleetQueryForTests(): void {
 	versions.clear();
 	revisions.clear();
 	versionless.clear();
+	statsGate.reset();
+}
+
+/** The data version the hub last reported for a machine's stats server (null: none; undefined: never heard). */
+export function statsVersionOf(id: string): number | null | undefined {
+	return versions.get(id);
 }
 
 export function updateStatsVersions(rows: VersionRow[]): void {
@@ -64,29 +75,41 @@ export function updateStatsVersions(rows: VersionRow[]): void {
 	if (changed) for (const listener of listeners) listener();
 }
 
+/** A `stats` frame from the hub stream: the same body as `GET /api/hub/stats-versions`. */
+export function applyStatsVersionsFrame(body: unknown): void {
+	if (typeof body === "object" && body !== null && "machines" in body && Array.isArray(body.machines)) {
+		if (statsGate.accept(null, body)) updateStatsVersions(body.machines as VersionRow[]);
+	}
+}
+
+const statsGate = createOrderGate();
+
 export function useStatsVersions(enabled = true): void {
+	const streamLive = useHubStreamLive();
 	useEffect(() => {
 		if (!enabled) return;
 		let alive = true;
 		const controller = new AbortController();
 		const poll = async () => {
+			const ticket = statsGate.begin();
 			try {
 				const response = await fetch("/api/hub/stats-versions", { signal: controller.signal });
 				if (!response.ok) return;
 				const data = (await response.json()) as { machines: VersionRow[] };
-				if (alive && Array.isArray(data.machines)) updateStatsVersions(data.machines);
+				if (alive && Array.isArray(data.machines) && statsGate.accept(ticket, data))
+					updateStatsVersions(data.machines);
 			} catch {
 				// Keep the last known versions until the hub responds again.
 			}
 		};
 		void poll();
-		const timer = setInterval(poll, 5000);
+		const timer = setInterval(poll, effectivePollMs(5000, true, streamLive));
 		return () => {
 			alive = false;
 			controller.abort();
 			clearInterval(timer);
 		};
-	}, [enabled]);
+	}, [enabled, streamLive]);
 }
 
 export function useFleetQuery<T, R>(
@@ -259,11 +282,12 @@ export function useFleetQuery<T, R>(
 			ok: machine.ok && !state?.error,
 			error: machine.ok ? (state?.error ?? null) : "unreachable",
 			outdated: machine.ok && (versionless.has(machine.id) || (!!state?.error && !!state.missingEndpoint)),
-			lastKnown: machine.ok && machine.stale === true,
+			lastKnown: machine.ok && isLastKnown(machineStateOf(machine)),
+			connecting: machine.ok && machineStateOf(machine) === "connecting",
 			stale:
 				cached !== undefined &&
 				(!machine.ok ||
-					machine.stale ||
+					isLastKnown(machineStateOf(machine)) ||
 					cached.revision !== (revisions.get(machine.id) ?? 0) ||
 					(state?.stale ?? false)),
 		};

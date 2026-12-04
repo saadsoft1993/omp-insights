@@ -210,7 +210,8 @@ test("failed live refresh clears parentLive and reports unavailable", async () =
 	await click(byText(view.container, "tr", "Server session"));
 	await settle();
 	expect(urls.some(url => url.includes("parentLive=1"))).toBe(true);
-	await settle(5200);
+	// One failed poll behind rows on screen is not news; the second in a row is.
+	await settle(10_400);
 	await settle();
 	expect(view.container.textContent).toContain("Live status unavailable for Mini");
 	expect(urls.some(url => url.includes("/session/subagents") && !url.includes("parentLive"))).toBe(true);
@@ -218,4 +219,4 @@ test("failed live refresh clears parentLive and reports unavailable", async () =
 	expect(view.container.textContent).not.toContain("Unknown");
 	expect(text(byText(view.container, "tr", "Server session")!)).not.toMatch(/Running|Ended/);
 	expect(text(byText(view.container, "tr", "Server session")!)).toContain("—");
-}, 10000);
+}, 15000);

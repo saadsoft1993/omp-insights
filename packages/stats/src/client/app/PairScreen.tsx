@@ -1,6 +1,6 @@
 import { KeyRound, RotateCw } from "lucide-react";
 import { type FormEvent, useState } from "react";
-import { useAutoPair, usePairingError } from "../data/pairing";
+import { useAutoPair, usePairingError, usePersonRefusal } from "../data/pairing";
 import { Card, ErrorState } from "../ui";
 import "../routes/hub.css";
 
@@ -66,9 +66,34 @@ function PairSteps() {
 	);
 }
 
+/** What a person sees: the hub's reason, and the one thing to do. They never see the owner's terminal steps. */
+function PersonPairing({ reason, error }: { reason: string; error: string | null }) {
+	return (
+		<main className="pair-screen">
+			<Card
+				title={
+					<span className="row">
+						<KeyRound size={15} /> Pair this browser
+					</span>
+				}
+				description="This hub only answers browsers its owner paired with it."
+			>
+				{error && <ErrorState error={`Pairing failed: ${error}`} />}
+				<p role="status">{reason}</p>
+				<ol className="pair-steps">
+					<li>Ask the hub owner for a pairing link made for your Tailscale login.</li>
+					<li>Open the link in this browser, once, before it expires.</li>
+				</ol>
+			</Card>
+		</main>
+	);
+}
+
 export function PairScreen() {
 	const autoPair = useAutoPair();
 	const error = usePairingError();
+	const person = usePersonRefusal();
+	if (person !== null) return <PersonPairing reason={person} error={error} />;
 	return (
 		<main className="pair-screen">
 			<Card

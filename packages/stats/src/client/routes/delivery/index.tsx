@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { Chart, Sparkline } from "../../charts";
-import { fetchHubReportPdf, getHubReport, getHubReportPart } from "../../data/hub";
+import { fetchHubReportPdf, getHubReportPart } from "../../data/hub";
+import { reportGeneration, useHubReport } from "../../data/hub-report";
 import { useQuery } from "../../data/query";
 import {
 	Badge,
@@ -17,6 +18,7 @@ import {
 	type Column,
 } from "../../ui";
 import type { ControlCenterRouteProps } from "../controlCenter";
+import { SavedCopyNotice } from "../SavedCopyNotice";
 import {
 	aggregate,
 	highlights,
@@ -55,10 +57,7 @@ const presets = [
 const fmt = (n: number) => n.toLocaleString();
 
 export default function DeliveryRoute({ active, params, setParams }: ControlCenterRouteProps) {
-	const query = useQuery(["hub-report", "delivery"], ({ signal }) => getHubReport<DeliveryData>("delivery", signal), {
-		enabled: active,
-		scope: "local",
-	});
+	const query = useHubReport<DeliveryData>("delivery", active);
 	const [person, setPerson] = useState<number | null>(null);
 	const [downloading, setDownloading] = useState(false);
 	const [pdfError, setPdfError] = useState("");
@@ -237,6 +236,7 @@ export default function DeliveryRoute({ active, params, setParams }: ControlCent
 					</button>
 				}
 			/>
+			<SavedCopyNotice savedAt={query.savedAt} failed={query.savedFailed} />
 			{pdfError && <p role="alert">{pdfError}</p>}
 			{data && (
 				<div className="delivery-controls">
@@ -411,7 +411,16 @@ export default function DeliveryRoute({ active, params, setParams }: ControlCent
 					</>
 				)}
 			</QueryView>
-			{data && <PersonModal data={data} person={person} from={from} to={to} onClose={() => setPerson(null)} />}
+			{data && (
+				<PersonModal
+					data={data}
+					live={query.savedAt === null}
+					person={person}
+					from={from}
+					to={to}
+					onClose={() => setPerson(null)}
+				/>
+			)}
 		</div>
 	);
 }
@@ -449,21 +458,23 @@ function SampleList({
 }
 function PersonModal({
 	data,
+	live,
 	person,
 	from,
 	to,
 	onClose,
 }: {
 	data: DeliveryData;
+	live: boolean;
 	person: number | null;
 	from: string;
 	to: string;
 	onClose: () => void;
 }) {
 	const query = useQuery(
-		["hub-report", "delivery", "details"],
+		["hub-report", "delivery", "details", reportGeneration(data)],
 		({ signal }) => getHubReportPart<Details>("delivery", "details", signal),
-		{ enabled: person !== null, scope: "local" },
+		{ enabled: person !== null && live, scope: "local", live: false, retain: false },
 	);
 	const p = person === null ? null : data.people[person],
 		row = person === null ? null : aggregate(data, from, to, "All", false).find(x => x.pi === person),
@@ -494,110 +505,114 @@ function PersonModal({
 		keys.map(([header, get]) => ({ key: header, header, render: get, sort: get }));
 	return (
 		<Modal open={person !== null} title={p?.name || "Person"} onClose={onClose} cancelLabel="Close">
-			<QueryView query={query} skeleton={<Skeleton height={200} />}>
-				{() => (
-					<div className="delivery-detail">
-						<p>
-							{p?.team}
-							{p?.lead ? " · reviewer" : ""}
-							{p && !p.roster ? " · outside contributor" : ""}
-							{det?.first ? ` · active ${det.first} → ${det.last}` : ""}
-						</p>
-						<StatGrid>
-							{[
-								["Units delivered", row?.units || 0],
-								["Delivered / authored", `${row?.delivered || 0} / ${row?.authored || 0}`],
-								["Landing rate", `${Math.round((row?.landing || 0) * 100)}%`],
-								["Days active", row?.days || 0],
-								["Features", row?.feature || 0],
-								["Fixes", row?.fix || 0],
-								["Tests", row?.test || 0],
-								["MRs merged by them", det?.reviews || 0],
-							].map(([label, value]) => (
-								<Stat key={label} label={label} value={value} />
-							))}
-						</StatGrid>
-						<h3>Trend — commits per period</h3>
-						<Chart
-							slots={series.length}
-							kind="bars"
-							stacked={false}
-							tickLabel={i => series[i]?.from || ""}
-							tooltipTitle={i => `${series[i]?.from} → ${series[i]?.to}`}
-							series={[
-								{
-									key: "authored",
-									label: "Authored",
-									color: "var(--chart-secondary)",
-									values: series.map(s => s.a),
-								},
-								{
-									key: "delivered",
-									label: "Delivered",
-									color: "var(--chart-primary)",
-									values: series.map(s => s.d),
-								},
-							]}
-						/>
-						<h3>Not on an integration branch</h3>
-						<Table
-							rows={branchRows}
-							rowKey={b => b.key}
-							columns={columns<(typeof branchRows)[number]>([
-								["Repo · branch", b => b.key],
-								["Commits", b => b.n],
-								["Lines", b => b.lines],
-								["Last commit", b => b.last],
-								["Age", b => `${Math.round((+new Date(data.maxDate) - +new Date(b.last)) / 86400000)}d`],
-								["Most recent work", b => b.title],
-							])}
-							empty="Everything this person wrote in this range reached an integration branch."
-						/>
-						<h3>Open merge requests</h3>
-						<Table
-							rows={det?.open_mrs || []}
-							rowKey={m => m.join("|")}
-							columns={columns<Detail["open_mrs"][number]>([
-								["Raised", m => m[0]],
-								["Age", m => `${Math.round((+new Date(data.maxDate) - +new Date(m[0])) / 86400000)}d`],
-								["Repo", m => m[1]],
-								["Target", m => m[2]],
-								["Title", m => m[3]],
-							])}
-							empty="No open merge requests."
-						/>
-						<h3>Closed without merging</h3>
-						<Table
-							rows={(det?.closed_mrs || []).slice(0, 12)}
-							rowKey={m => m.join("|")}
-							columns={columns<Detail["closed_mrs"][number]>([
-								["Raised", m => m[0]],
-								["Repo", m => m[1]],
-								["Target", m => m[2]],
-								["Title", m => m[3]],
-							])}
-							empty="Nothing abandoned."
-						/>
-						<h3>Delivered in this range</h3>
-						{samples.length ? (
-							<SampleList samples={samples.slice(0, 14)} data={data} />
-						) : (
-							<p>Nothing landed in this range.</p>
-						)}
-						<h3>Where they worked</h3>
-						<div className="delivery-repos">
-							{Object.entries(repos)
-								.sort((a, b) => b[1] - a[1])
-								.slice(0, 10)
-								.map(([name, count]) => (
-									<Badge key={name}>
-										{name} {count}
-									</Badge>
+			{!live ? (
+				<p>Details load once the latest report is in.</p>
+			) : (
+				<QueryView query={query} skeleton={<Skeleton height={200} />}>
+					{() => (
+						<div className="delivery-detail">
+							<p>
+								{p?.team}
+								{p?.lead ? " · reviewer" : ""}
+								{p && !p.roster ? " · outside contributor" : ""}
+								{det?.first ? ` · active ${det.first} → ${det.last}` : ""}
+							</p>
+							<StatGrid>
+								{[
+									["Units delivered", row?.units || 0],
+									["Delivered / authored", `${row?.delivered || 0} / ${row?.authored || 0}`],
+									["Landing rate", `${Math.round((row?.landing || 0) * 100)}%`],
+									["Days active", row?.days || 0],
+									["Features", row?.feature || 0],
+									["Fixes", row?.fix || 0],
+									["Tests", row?.test || 0],
+									["MRs merged by them", det?.reviews || 0],
+								].map(([label, value]) => (
+									<Stat key={label} label={label} value={value} />
 								))}
+							</StatGrid>
+							<h3>Trend — commits per period</h3>
+							<Chart
+								slots={series.length}
+								kind="bars"
+								stacked={false}
+								tickLabel={i => series[i]?.from || ""}
+								tooltipTitle={i => `${series[i]?.from} → ${series[i]?.to}`}
+								series={[
+									{
+										key: "authored",
+										label: "Authored",
+										color: "var(--chart-secondary)",
+										values: series.map(s => s.a),
+									},
+									{
+										key: "delivered",
+										label: "Delivered",
+										color: "var(--chart-primary)",
+										values: series.map(s => s.d),
+									},
+								]}
+							/>
+							<h3>Not on an integration branch</h3>
+							<Table
+								rows={branchRows}
+								rowKey={b => b.key}
+								columns={columns<(typeof branchRows)[number]>([
+									["Repo · branch", b => b.key],
+									["Commits", b => b.n],
+									["Lines", b => b.lines],
+									["Last commit", b => b.last],
+									["Age", b => `${Math.round((+new Date(data.maxDate) - +new Date(b.last)) / 86400000)}d`],
+									["Most recent work", b => b.title],
+								])}
+								empty="Everything this person wrote in this range reached an integration branch."
+							/>
+							<h3>Open merge requests</h3>
+							<Table
+								rows={det?.open_mrs || []}
+								rowKey={m => m.join("|")}
+								columns={columns<Detail["open_mrs"][number]>([
+									["Raised", m => m[0]],
+									["Age", m => `${Math.round((+new Date(data.maxDate) - +new Date(m[0])) / 86400000)}d`],
+									["Repo", m => m[1]],
+									["Target", m => m[2]],
+									["Title", m => m[3]],
+								])}
+								empty="No open merge requests."
+							/>
+							<h3>Closed without merging</h3>
+							<Table
+								rows={(det?.closed_mrs || []).slice(0, 12)}
+								rowKey={m => m.join("|")}
+								columns={columns<Detail["closed_mrs"][number]>([
+									["Raised", m => m[0]],
+									["Repo", m => m[1]],
+									["Target", m => m[2]],
+									["Title", m => m[3]],
+								])}
+								empty="Nothing abandoned."
+							/>
+							<h3>Delivered in this range</h3>
+							{samples.length ? (
+								<SampleList samples={samples.slice(0, 14)} data={data} />
+							) : (
+								<p>Nothing landed in this range.</p>
+							)}
+							<h3>Where they worked</h3>
+							<div className="delivery-repos">
+								{Object.entries(repos)
+									.sort((a, b) => b[1] - a[1])
+									.slice(0, 10)
+									.map(([name, count]) => (
+										<Badge key={name}>
+											{name} {count}
+										</Badge>
+									))}
+							</div>
 						</div>
-					</div>
-				)}
-			</QueryView>
+					)}
+				</QueryView>
+			)}
 		</Modal>
 	);
 }

@@ -29,6 +29,7 @@ describe("dashboard navigation", () => {
 			expect.arrayContaining(["sessions", "history"]),
 		);
 		expect(NAV.find(group => group.heading === "Settings")?.items.map(item => item.id)).toEqual([
+			"settings",
 			"relay",
 			"alerts",
 			"jobs",

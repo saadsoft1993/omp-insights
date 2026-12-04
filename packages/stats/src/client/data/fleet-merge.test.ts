@@ -76,24 +76,6 @@ describe("fleet merges", () => {
 		expect(merged.overall.cacheSavings).toBe(0.5);
 		expect(merged.timeSeries[0].requests).toBe(2);
 		expect(mergeOverview([a]).overall.totalRequests).toBe(10);
-		const side = (totalRequests: number) => ({
-			category: "title",
-			decision: false,
-			totalRequests,
-			totalInputTokens: totalRequests,
-			totalOutputTokens: 0,
-			totalCacheReadTokens: 0,
-			totalCacheWriteTokens: 0,
-			totalCost: 0,
-		});
-		const sides = mergeOverview([
-			{ ...a, bySideChannel: [side(2)] },
-			{ ...b, bySideChannel: [side(3), { ...side(1), decision: true }] },
-		]).bySideChannel;
-		expect(sides.map(row => [row.decision, row.totalRequests])).toEqual([
-			[false, 5],
-			[true, 1],
-		]);
 	});
 	it("merges model counts, performance, and costs", () => {
 		const performance = {
@@ -155,7 +137,7 @@ describe("fleet merges", () => {
 		const gain: GainDashboardStats = {
 			overall: totals,
 			bySource: { snapcompact: totals, compaction: totals },
-			timeSeries: [{ date: "2026-01-01", snapcompact: 5, compaction: 0, total: 5 }],
+			timeSeries: [{ date: "2026-01-01", snapcompact: 5, compaction: 5, total: 10 }],
 			project: null,
 			projects: ["/home/me/p"],
 		};
@@ -166,35 +148,6 @@ describe("fleet merges", () => {
 			]).overall.reductionPercent,
 		).toBe(0.2);
 		expect(mergeGain([{ machine: "a", home: "/home/me", data: gain }]).projects).toEqual(["~/p"]);
-		// Imaged tool results record no original size: one such machine keeps the fleet's reduction unknown.
-		const unsized = {
-			savedTokens: 100,
-			savedBytes: 400,
-			hits: 2,
-			outputBytes: 0,
-			originalBytes: 0,
-			reductionPercent: null,
-		};
-		const sized = {
-			savedTokens: 150,
-			savedBytes: 600,
-			hits: 1,
-			outputBytes: 400,
-			originalBytes: 1000,
-			reductionPercent: 0.6,
-		};
-		const overall = mergeGain([
-			{ machine: "a", home: "/home/me", data: { ...gain, overall: unsized } },
-			{ machine: "b", home: "/home/me", data: { ...gain, overall: sized } },
-		]).overall;
-		expect(overall).toEqual({
-			savedTokens: 250,
-			savedBytes: 1000,
-			hits: 3,
-			outputBytes: 0,
-			originalBytes: 0,
-			reductionPercent: null,
-		});
 	});
 	it("adds tool, flow and frustration counts", () => {
 		const tool = { byTool: [], byToolModel: [], series: [{ timestamp: 1, tool: "read", calls: 2, errors: 1 }] };

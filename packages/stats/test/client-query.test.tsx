@@ -203,6 +203,78 @@ describe("live query revalidation", () => {
 	});
 });
 
+describe("live version bumps", () => {
+	/** Mounts `queries` under a live stream, then bumps the data version twice and lets every throttle pass. */
+	async function bumpTwice(queries: { options?: Parameters<typeof useQuery>[2] }[]): Promise<number[]> {
+		let receive: ((event: { data: string }) => void) | undefined;
+		class SyntheticEventSource {
+			set onmessage(listener: (event: { data: string }) => void) {
+				receive = listener;
+			}
+			close() {}
+		}
+		installGlobal("EventSource", SyntheticEventSource);
+		const counts = queries.map(() => 0);
+		const keys = queries.map(() => freshKey());
+		vi.useFakeTimers();
+		try {
+			function One({ index, options }: { index: number; options?: Parameters<typeof useQuery>[2] }) {
+				useQuery(
+					[keys[index]],
+					() => {
+						counts[index]++;
+						return Promise.resolve(counts[index]);
+					},
+					options,
+				);
+				return null;
+			}
+			const view = mount();
+			await act(async () =>
+				view.render(
+					<LiveProvider>
+						{queries.map((query, index) => (
+							<One key={keys[index]} index={index} options={query.options} />
+						))}
+					</LiveProvider>,
+				),
+			);
+			for (const version of [1, 2]) {
+				await act(async () => {
+					if (!receive) throw new Error("Expected live listener");
+					receive({
+						data: JSON.stringify({
+							version,
+							indexingHours: 0,
+							sync: { phase: "idle", current: 0, total: 0, processed: 0, lastSyncedAt: null, error: null },
+						}),
+					});
+				});
+				await act(async () => {
+					vi.advanceTimersByTime(5000);
+				});
+			}
+			return counts;
+		} finally {
+			vi.useRealTimers();
+		}
+	}
+
+	it("refetches machine data on a bump but never the hub's own data", async () => {
+		const [machineData, hubData, hubDataLive] = await bumpTwice([
+			{},
+			{ options: { scope: "local" } },
+			{ options: { scope: "local", live: true } },
+		]);
+		// Stats follow the live stream: the first load plus one per bump.
+		expect(machineData).toBe(3);
+		// Hub data is the same request count as before any bump.
+		expect(hubData).toBe(1);
+		// Asking for it explicitly still works.
+		expect(hubDataLive).toBe(3);
+	});
+});
+
 describe("trace revalidation", () => {
 	it("reuses the previous trace object on 304 without parsing a body", async () => {
 		const trace = { file: "/s.jsonl", tracks: [] };

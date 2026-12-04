@@ -169,12 +169,22 @@
 .subscription-track {
 	height: 6px;
 	border-radius: 999px;
-	overflow: hidden;
 	background: var(--line-2);
 	margin: 5px 0;
+	position: relative;
+}
+.subscription-cutoff {
+	position: absolute;
+	top: -2px;
+	bottom: -2px;
+	width: 2px;
+	margin-left: -1px;
+	border-radius: 1px;
+	background: var(--ink-2);
 }
 .subscription-track > div {
 	height: 100%;
+	border-radius: 999px;
 	background: var(--accent-a);
 }
 .subscription-track > div[data-level="warn"] {
@@ -197,6 +207,48 @@
 	gap: 8px;
 	align-items: center;
 	margin-top: auto;
+}
+.usage-cutoff {
+	display: grid;
+	gap: 6px;
+	min-width: 0;
+}
+.usage-cutoff-head {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: space-between;
+	gap: 4px 8px;
+}
+.usage-cutoff-controls {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+}
+.usage-cutoff-controls input[type="number"] {
+	width: 9em;
+	max-width: 100%;
+	min-width: 0;
+}
+.usage-cutoff-enforce {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+}
+.usage-cutoff-result {
+	display: grid;
+	gap: 2px;
+}
+.usage-cutoff [role="alert"] {
+	margin: 0;
+	color: var(--bad);
+	overflow-wrap: anywhere;
+}
+.usage-cutoff small {
+	overflow-wrap: anywhere;
+}
+.usage-cutoff-effect[data-effect="routing"] {
+	color: var(--ink-2);
 }
 .accounts-details {
 	border: 1px solid var(--line-2);

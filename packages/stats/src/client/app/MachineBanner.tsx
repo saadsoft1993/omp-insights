@@ -79,7 +79,8 @@ export function missingMachineNotes(machines: FleetQueryMachine[]): MissingMachi
 		machine => !machine.lastKnown && machine.error !== "unreachable" && machine.outdated,
 	);
 	// The hub's grace period explains everything else about the machine (a timed-out refresh included).
-	const lastKnown = machines.filter(machine => machine.lastKnown);
+	const connecting = machines.filter(machine => machine.connecting);
+	const lastKnown = machines.filter(machine => machine.lastKnown && !machine.connecting);
 	const failed = machines.filter(
 		machine =>
 			!machine.lastKnown && machine.error !== "unreachable" && !machine.outdated && (!machine.ok || machine.stale),
@@ -99,6 +100,11 @@ export function missingMachineNotes(machines: FleetQueryMachine[]): MissingMachi
 				outdated.length > 1
 					? `Stats on ${names(outdated)} are out of date (update the hub).`
 					: `${names(outdated)}'s stats are out of date (update the hub).`,
+			detail: null,
+		});
+	if (connecting.length)
+		notes.push({
+			text: `${names(connecting)} ${connecting.length > 1 ? "are" : "is"} connecting; ${connecting.length > 1 ? "their" : "its"} numbers show once the hub has heard from ${connecting.length > 1 ? "them" : "it"}.`,
 			detail: null,
 		});
 	if (lastKnown.length)

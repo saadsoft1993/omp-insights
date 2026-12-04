@@ -1,4 +1,3 @@
-import { Copy } from "lucide-react";
 import { useState } from "react";
 import { getHubAlerts, type HubAlerts, sendHubTestAlert } from "../data/hub";
 import { type Column, EmptyState, PageHeader, Table } from "../ui";
@@ -79,11 +78,6 @@ const RULES: readonly {
 	},
 ];
 
-/** Only the start of the topic: anyone who knows the whole name can read the alerts. */
-export function maskTopic(topic: string | null): string {
-	return topic ? `${topic.slice(0, 8)}…` : "–";
-}
-
 export function AlertsRoute({ active }: AlertsRouteProps) {
 	const { machines, all, fleet } = useOpsMachines();
 	const alerts = usePerMachine("alerts", machines, (id, signal) => getHubAlerts(signal, id || undefined), {
@@ -94,20 +88,6 @@ export function AlertsRoute({ active }: AlertsRouteProps) {
 	const [notice, setNotice] = useState<Notice | null>(null);
 	const [sending, setSending] = useState<string | null>(null);
 
-	const copy = async (row: ChannelRow) => {
-		const a = row.alerts;
-		if (!a?.topic) return;
-		try {
-			await navigator.clipboard.writeText(a.topic);
-			setNotice({ tone: "ok", text: `${row.machine.name}'s topic copied: subscribe to it in the ntfy app.` });
-		} catch {
-			setNotice({
-				tone: "bad",
-				// The topic is a secret: never show it in full, even as a fallback.
-				text: "Couldn't copy: the browser blocked the clipboard. The topic stays hidden.",
-			});
-		}
-	};
 	const test = async (row: ChannelRow) => {
 		setSending(row.machine.id);
 		setNotice(null);
@@ -175,24 +155,10 @@ export function AlertsRoute({ active }: AlertsRouteProps) {
 			key: "target",
 			header: "Target",
 			render: c =>
-				c.alerts?.enabled && c.alerts.topic ? (
-					<span className="ops-target">
-						<span className="ops-pc-text" title="The full topic is only copied, never shown">
-							<span className="ops-pc-title ops-mono">ntfy · {maskTopic(c.alerts.topic)}</span>
-							<span className="ops-pc-sub">{c.alerts.server}</span>
-						</span>
-						<button
-							type="button"
-							className="btn"
-							data-size="sm"
-							data-variant="ghost"
-							data-icon="true"
-							aria-label={`Copy ${c.machine.name}'s topic`}
-							title="Copy the topic"
-							onClick={() => copy(c)}
-						>
-							<Copy size={13} />
-						</button>
+				c.alerts?.enabled && c.alerts.topicSet ? (
+					<span className="ops-pc-text">
+						<span className="ops-pc-title ops-mono">ntfy · topic set</span>
+						<span className="ops-pc-sub">{c.alerts.server}</span>
 					</span>
 				) : c.alerts ? (
 					<span className="ops-pc-text">
@@ -382,7 +348,7 @@ export function AlertsRoute({ active }: AlertsRouteProps) {
 				title="Channels"
 				subtitle={
 					<>
-						One ntfy topic per machine · keep the topic private: anyone who knows it can read the alerts
+						One ntfy topic per machine · the topic is never shown here
 						{timedOut.length > 0 && (
 							<span className="ops-warn"> · {timedOut.map(c => c.machine.name).join(", ")} didn't answer</span>
 						)}

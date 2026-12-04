@@ -3,7 +3,7 @@
  * once the approved plan has started. The page then polls the instance's current session for the outcome.
  */
 import { ApiError } from "../api";
-import { type HubPlanNotesStatus, hubFetch, hubPost } from "./hub";
+import { type HeldReply, type HubPlanNotesStatus, hubFetch, hubPost } from "./hub";
 
 export type NotesChoice = "execute" | "compact" | "keep";
 
@@ -35,7 +35,7 @@ export function postPlanNotes(
 	instanceId: string,
 	body: PlanNotesRequest,
 	machine: string | undefined,
-): Promise<PlanNotesAccepted> {
+): Promise<PlanNotesAccepted | HeldReply> {
 	return hubPost(`instances/${encodeURIComponent(instanceId)}/plan-notes`, { ...body }, machine);
 }
 

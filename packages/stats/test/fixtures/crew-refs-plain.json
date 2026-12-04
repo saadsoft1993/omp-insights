@@ -1,0 +1,192 @@
+{
+ "machines": [
+  {
+   "at": 1,
+   "id": "self",
+   "state": "fresh"
+  }
+ ],
+ "now": 5,
+ "sessions": [
+  {
+   "busy": false,
+   "crew": {
+    "name": "n0",
+    "run": "r1",
+    "summary": {
+     "lanes": [
+      {
+       "finished": true,
+       "repo": "r",
+       "state": "live",
+       "title": "lane 0"
+      },
+      {
+       "finished": false,
+       "repo": "r",
+       "state": "live",
+       "title": "lane 1"
+      },
+      {
+       "finished": false,
+       "repo": "r",
+       "state": "live",
+       "title": "lane 2"
+      },
+      {
+       "finished": false,
+       "repo": "r",
+       "state": "live",
+       "title": "lane 3"
+      },
+      {
+       "finished": false,
+       "repo": "r",
+       "state": "live",
+       "title": "lane 4"
+      },
+      {
+       "finished": true,
+       "repo": "r",
+       "state": "live",
+       "title": "lane 5"
+      }
+     ],
+     "queued": []
+    }
+   },
+   "instanceId": "m0",
+   "lastActivityAt": 0
+  },
+  {
+   "busy": false,
+   "crew": {
+    "name": "n1",
+    "run": "r1",
+    "summary": {
+     "lanes": [
+      {
+       "finished": true,
+       "repo": "r",
+       "state": "live",
+       "title": "lane 0"
+      },
+      {
+       "finished": false,
+       "repo": "r",
+       "state": "live",
+       "title": "lane 1"
+      },
+      {
+       "finished": false,
+       "repo": "r",
+       "state": "live",
+       "title": "lane 2"
+      },
+      {
+       "finished": false,
+       "repo": "r",
+       "state": "live",
+       "title": "lane 3"
+      },
+      {
+       "finished": false,
+       "repo": "r",
+       "state": "live",
+       "title": "lane 4"
+      },
+      {
+       "finished": true,
+       "repo": "r",
+       "state": "live",
+       "title": "lane 5"
+      }
+     ],
+     "queued": []
+    }
+   },
+   "instanceId": "m1",
+   "lastActivityAt": 1
+  },
+  {
+   "busy": false,
+   "crew": {
+    "name": "n2",
+    "run": "r1",
+    "summary": {
+     "lanes": [
+      {
+       "finished": true,
+       "repo": "r",
+       "state": "live",
+       "title": "lane 0"
+      },
+      {
+       "finished": false,
+       "repo": "r",
+       "state": "live",
+       "title": "lane 1"
+      },
+      {
+       "finished": false,
+       "repo": "r",
+       "state": "live",
+       "title": "lane 2"
+      },
+      {
+       "finished": false,
+       "repo": "r",
+       "state": "live",
+       "title": "lane 3"
+      },
+      {
+       "finished": false,
+       "repo": "r",
+       "state": "live",
+       "title": "lane 4"
+      },
+      {
+       "finished": true,
+       "repo": "r",
+       "state": "live",
+       "title": "lane 5"
+      }
+     ],
+     "queued": []
+    }
+   },
+   "instanceId": "m2",
+   "lastActivityAt": 2
+  },
+  {
+   "crew": {
+    "name": "o",
+    "run": "r2",
+    "summary": {
+     "lanes": [
+      {
+       "finished": true,
+       "state": "live",
+       "title": "solo"
+      }
+     ],
+     "queued": [
+      "t"
+     ]
+    }
+   },
+   "instanceId": "o1"
+  },
+  {
+   "crew": {
+    "name": "nosummary",
+    "run": "r3"
+   },
+   "instanceId": "p1"
+  },
+  {
+   "busy": true,
+   "instanceId": "plain"
+  }
+ ]
+}

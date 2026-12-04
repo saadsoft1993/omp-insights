@@ -104,11 +104,41 @@ describe("StatsLive watcher debounce", () => {
 		});
 		try {
 			live.start();
-			for (let elapsed = 0; elapsed < 5_000; elapsed += 500) {
+			for (let elapsed = 0; elapsed < 2_000; elapsed += 500) {
 				onChange?.("change", "--tmp--/session.jsonl");
 				vi.advanceTimersByTime(500);
 			}
 			expect(requested.filter(files => files !== undefined)).toHaveLength(1);
+		} finally {
+			live.stop();
+			vi.restoreAllMocks();
+		}
+	});
+	it("syncs by the 2 s freshness deadline when a transcript is written every 300 ms", () => {
+		vi.useFakeTimers();
+		let onChange: ((event: string, filename: string | null) => void) | undefined;
+		vi.spyOn(fs, "watch").mockImplementation(((_root: string, _opts: unknown, listener: typeof onChange) => {
+			onChange = listener;
+			return Object.assign(new EventEmitter(), { close() {} });
+		}) as unknown as typeof fs.watch);
+		const live = new StatsLive();
+		let elapsed = 0;
+		const syncedAt: number[] = [];
+		vi.spyOn(live, "requestSync").mockImplementation(files => {
+			if (files !== undefined) syncedAt.push(elapsed);
+		});
+		try {
+			live.start();
+			for (; elapsed < 6_000;) {
+				onChange?.("change", "--tmp--/session.jsonl");
+				vi.advanceTimersByTime(300);
+				elapsed += 300;
+			}
+			// The debounce never settles under 300 ms writes; only the max-wait timer flushes, and it must not
+			// let a write wait past 2 s (the writing tick lands at most one 300 ms step after the deadline).
+			expect(syncedAt[0]).toBeLessThanOrEqual(2_100);
+			expect(syncedAt.length).toBeGreaterThanOrEqual(2);
+			for (let i = 1; i < syncedAt.length; i++) expect(syncedAt[i] - syncedAt[i - 1]).toBeLessThanOrEqual(2_100);
 		} finally {
 			live.stop();
 			vi.restoreAllMocks();

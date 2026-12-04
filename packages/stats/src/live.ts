@@ -2,6 +2,9 @@
  * Live ingest for a running dashboard: background session sync, rollup
  * refresh, and a status stream the client subscribes to (`/api/events`).
  *
+ * Ingest starts when the server binds (`startServer`), not when a page connects, and a background scan of
+ * recently written transcripts runs at the hub-set interval whether or not a watcher or a page exists.
+ *
  * The dashboard never waits for ingest. {@link StatsLive.start} kicks a full
  * sync in the background and watches the sessions directory; changed
  * transcripts are re-synced (only those files) shortly after they are written.
@@ -15,14 +18,16 @@ import * as path from "node:path";
 import { getSessionsDir, hasFsCode, isEacces, logger } from "@oh-my-pi/pi-utils";
 import { syncAllSessions } from "./aggregator";
 import { getDataVersion, initDb } from "./db";
-import { isCompressScratchPath, listAllSessionFiles } from "./parser";
+import { getParseFailures } from "./ingest-coverage";
+import { readIngestSettings } from "./ingest-settings";
+import { isCompressScratchPath, isRunArtifactName, listAllSessionFiles } from "./parser";
 import { getRollupStatus, refreshRollups } from "./rollup";
-import type { LiveStatus, LiveSyncStatus } from "./shared-types";
+import type { IngestStatus, LiveStatus, LiveSyncStatus } from "./shared-types";
 
 /** Wait this long after the last transcript write before syncing it. */
 const WATCH_DEBOUNCE_MS = 800;
-/** Sync pending writes at most this long after the first, even while agents keep writing (the debounce never settles). */
-const WATCH_MAX_WAIT_MS = 5000;
+/** Sync pending writes at most this long after the first, even while agents keep writing (the debounce never settles). Kept at the fork's 2 s freshness bound, not upstream's 5 s. */
+const WATCH_MAX_WAIT_MS = 2000;
 /** Spacing from the end of one full resync to the start of the next, catching anything the watcher missed. */
 const FULL_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 /** Minimum spacing of `version` bumps; each bump makes open pages refetch. */
@@ -40,6 +45,19 @@ const RECENT_SCAN_MS = 1500;
 const RECENT_WRITE_WINDOW_MS = 10 * 60 * 1000;
 /** Minimum spacing of progress-only status events. */
 const PROGRESS_THROTTLE_MS = 150;
+
+/** How often the hub-written settings are checked while a scan is waiting, so a changed interval applies at once. */
+const SETTINGS_POLL_MS = 2000;
+
+/** Knobs for tests; production uses the defaults. */
+export interface StatsLiveOptions {
+	/** Watch the sessions directory. Off, ingest relies on the timers alone. Default on. */
+	watcher?: boolean;
+	/** Milliseconds per second of the scan interval setting. Default 1000. */
+	intervalUnitMs?: number;
+	/** Milliseconds between settings checks. Default 2000. */
+	settingsPollMs?: number;
+}
 
 /** Receives each distinct status and its JSON serialization (shared by every listener). */
 type Listener = (status: LiveStatus, frame: string) => void;
@@ -66,6 +84,17 @@ export class StatsLive {
 	#lastVersionAt = 0;
 	#lastRecentScan = 0;
 	#scanningRecent = false;
+	#scanTimer: NodeJS.Timeout | null = null;
+	#settingsTimer: NodeJS.Timeout | null = null;
+	/** Interval (seconds) the pending scan timer was armed with, and when it was armed. */
+	#armedIntervalS = 0;
+	#armedAt = 0;
+	#lastScanAt: number | null = null;
+	readonly #options: Required<StatsLiveOptions>;
+
+	constructor(options: StatsLiveOptions = {}) {
+		this.#options = { watcher: true, intervalUnitMs: 1000, settingsPollMs: SETTINGS_POLL_MS, ...options };
+	}
 
 	/** Queued work: specific files, or `"all"` for a full sync. */
 	#queued: Set<string> | "all" | null = null;
@@ -87,15 +116,72 @@ export class StatsLive {
 	start(): void {
 		if (this.#started) return;
 		this.#started = true;
-		this.#watch();
+		if (this.#options.watcher) this.#watch();
 		// Each full sync schedules the next when it ends (see #runSync).
+		this.#scheduleScan();
+		this.#settingsTimer = setInterval(() => this.#applySettings(), this.#options.settingsPollMs);
+		this.#settingsTimer.unref?.();
 		this.requestSync();
+	}
+
+	/** Ingest health for `GET /api/ingest`: interval in force, last scan and sync, files that failed to parse. */
+	ingestStatus(): IngestStatus {
+		const settings = readIngestSettings();
+		return {
+			running: this.#started,
+			scanIntervalS: settings.scanIntervalS,
+			scanIntervalSource: settings.source,
+			settingsError: settings.error,
+			lastScanAt: this.#lastScanAt,
+			lastSyncedAt: this.#sync.lastSyncedAt,
+			parseFailures: getParseFailures(),
+		};
+	}
+
+	/** Arm the next background scan with the interval currently in the hub-written file. */
+	#scheduleScan(): void {
+		this.#armedIntervalS = readIngestSettings().scanIntervalS;
+		this.#armedAt = Date.now();
+		this.#armScanTimer(this.#armedIntervalS * this.#options.intervalUnitMs);
+	}
+
+	#armScanTimer(delayMs: number): void {
+		clearTimeout(this.#scanTimer ?? undefined);
+		this.#scanTimer = setTimeout(() => {
+			this.#scanTimer = null;
+			if (!this.#started) return;
+			void this.scanRecent().finally(() => {
+				if (this.#started) this.#scheduleScan();
+			});
+		}, delayMs);
+		this.#scanTimer.unref?.();
+	}
+
+	/**
+	 * A changed interval re-arms the waiting scan timer from when it was armed: a shorter interval fires sooner
+	 * (at once if it has already elapsed), a longer one defers. A scan that is running re-reads the file when it ends.
+	 */
+	#applySettings(): void {
+		if (!this.#started || !this.#scanTimer) return;
+		const intervalS = readIngestSettings().scanIntervalS;
+		if (intervalS === this.#armedIntervalS) return;
+		this.#armedIntervalS = intervalS;
+		this.#armScanTimer(Math.max(0, this.#armedAt + intervalS * this.#options.intervalUnitMs - Date.now()));
+	}
+
+	/** One background scan now: sync transcripts changed in the last 10 minutes, with or without a watcher. */
+	async scanRecent(): Promise<void> {
+		await this.#syncRecent(true);
+		this.#lastScanAt = Date.now();
 	}
 
 	stop(): void {
 		this.#started = false;
 		this.#watcher?.close();
 		this.#watcher = null;
+		clearTimeout(this.#scanTimer ?? undefined);
+		clearInterval(this.#settingsTimer ?? undefined);
+		this.#scanTimer = this.#settingsTimer = null;
 		for (const timer of [
 			this.#fullSyncTimer,
 			this.#debounceTimer,
@@ -133,29 +219,52 @@ export class StatsLive {
 	 * read from their stored offset.
 	 */
 	syncRecentlyWritten(): void {
+		void this.#syncRecent(false);
+	}
+
+	/**
+	 * Find recently modified transcripts and queue them. The live-view poll is rate-limited; the background scan
+	 * ({@link scanRecent}) is not, and resolves once the queued sync has finished so its caller can time the next one.
+	 */
+	async #syncRecent(background: boolean): Promise<void> {
 		const now = Date.now();
-		if (this.#scanningRecent || now - this.#lastRecentScan < RECENT_SCAN_MS) return;
+		if (this.#scanningRecent || (!background && now - this.#lastRecentScan < RECENT_SCAN_MS)) return;
 		this.#lastRecentScan = now;
 		this.#scanningRecent = true;
-		void (async () => {
-			try {
-				const recent: string[] = [];
-				await Promise.all(
-					(await listAllSessionFiles()).map(async file => {
-						try {
-							if (now - (await fs.promises.stat(file)).mtimeMs <= RECENT_WRITE_WINDOW_MS) recent.push(file);
-						} catch {
-							// Removed between listing and stat: nothing to sync.
-						}
-					}),
-				);
-				if (recent.length > 0) this.requestSync(recent);
-			} catch (error) {
-				logger.debug("Stats recent-transcript scan failed", { error: String(error) });
-			} finally {
-				this.#scanningRecent = false;
+		try {
+			const recent: string[] = [];
+			await Promise.all(
+				(await listAllSessionFiles()).map(async file => {
+					try {
+						if (now - (await fs.promises.stat(file)).mtimeMs <= RECENT_WRITE_WINDOW_MS) recent.push(file);
+					} catch {
+						// Removed between listing and stat: nothing to sync.
+					}
+				}),
+			);
+			if (recent.length > 0) {
+				this.requestSync(recent);
+				if (background) await this.#idle();
 			}
-		})();
+		} catch (error) {
+			logger.debug("Stats recent-transcript scan failed", { error: String(error) });
+		} finally {
+			this.#scanningRecent = false;
+		}
+	}
+
+	/**
+	 * Resolves when no scan, sync or queued work is left. A sync cannot be cancelled once it runs, so a caller that
+	 * stops this hub and then moves or closes the database (test teardown) awaits this first, or the sync would write
+	 * into whatever database is current when it gets there.
+	 */
+	async settled(): Promise<void> {
+		while (this.#scanningRecent || this.#syncing || this.#queued) await Bun.sleep(10);
+	}
+
+	/** Resolves when no sync is running or queued. */
+	async #idle(): Promise<void> {
+		while (this.#syncing || this.#queued) await Bun.sleep(25);
 	}
 
 	async #drain(): Promise<void> {
@@ -319,7 +428,12 @@ export class StatsLive {
 		};
 		try {
 			this.#watcher = fs.watch(root, { recursive: true }, (_event, filename) => {
-				if (!filename?.endsWith(".jsonl") || isCompressScratchPath(filename)) return;
+				if (
+					!filename?.endsWith(".jsonl") ||
+					isCompressScratchPath(filename) ||
+					isRunArtifactName(path.basename(filename))
+				)
+					return;
 				pending.add(path.join(root, filename));
 				clearTimeout(this.#debounceTimer ?? undefined);
 				this.#debounceTimer = setTimeout(flush, WATCH_DEBOUNCE_MS);
@@ -370,4 +484,9 @@ let instance: StatsLive | null = null;
 export function statsLive(): StatsLive {
 	instance ??= new StatsLive();
 	return instance;
+}
+
+/** {@link StatsLive.settled} for the process-wide hub, if one was ever created. */
+export async function settleStatsLive(): Promise<void> {
+	await instance?.settled();
 }

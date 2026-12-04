@@ -1398,6 +1398,46 @@ export interface LiveTrafficStats {
 	recent: LiveRequest[];
 }
 
+/** How a run was launched; `subagent` transcripts are told apart by path, the rest by the session header. */
+export type RunKind = "interactive" | "print" | "rpc" | "subagent";
+
+/** Background-ingest health the Coverage section and the Runs page read (`GET /api/ingest`). */
+export interface IngestStatus {
+	/** Whether ingest is running (it starts when the server binds, with or without a page). */
+	running: boolean;
+	/** Seconds between background scans of recently written transcripts. */
+	scanIntervalS: number;
+	/** Where the interval came from: the hub-written file, or the built-in default. */
+	scanIntervalSource: "default" | "file";
+	/** Set when the hub-written settings file was present but unusable; the default interval is in force. */
+	settingsError: string | null;
+	/** ms epoch of the last finished background scan, or null before the first. */
+	lastScanAt: number | null;
+	/** ms epoch of the last sync that finished without error, or null. */
+	lastSyncedAt: number | null;
+	/** Transcripts that failed to parse; file names only. */
+	parseFailures: {
+		count: number;
+		files: string[];
+		/** Per file: complete lines that were not valid JSON, and whether the file ends in an unfinished write. */
+		details: ParseFailureDetail[];
+	};
+}
+
+/** Why a transcript is listed in Coverage. */
+export interface ParseFailureDetail {
+	file: string;
+	/** Newline-terminated lines that were not valid JSON (corruption); 0 for a file that could not be read. */
+	malformedLines: number;
+	/** A final line without a newline that is not yet valid JSON: a write in progress, not corruption. */
+	incompleteTrailing: boolean;
+	/** Set when the file could not be read at all: a fixed label, never exception text. */
+	error: ParseFailureKind | null;
+}
+
+/** Bounded reasons a transcript could not be read. */
+export type ParseFailureKind = "missing" | "permission-denied" | "io-error" | "unreadable";
+
 /**
  * One row of the Traces session list: a root session with every child
  * transcript (task subagents, advisors) folded in.
@@ -1414,6 +1454,13 @@ export interface SessionSummary {
 	parentSession: string | null;
 	continuationOf: string | null;
 	missing: boolean;
+	/** Launch kind; transcripts written before headers recorded it count as `interactive`. */
+	runKind: RunKind;
+	/**
+	 * True for a subagent row: its cost and requests are already inside its parent's row, so a total over a mixed
+	 * list must skip it. Absent or false for root rows.
+	 */
+	countedInParent?: boolean;
 	/** ms epoch of first activity. */
 	startedAt: number;
 	/** ms epoch of last activity, children included. */

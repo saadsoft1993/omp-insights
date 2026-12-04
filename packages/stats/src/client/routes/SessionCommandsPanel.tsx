@@ -1,5 +1,6 @@
 import { ApiError } from "../api";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useRowChangeRefetch } from "../data/row-refetch";
 import {
 	getSessionInfo,
 	type HubSession,
@@ -252,6 +253,8 @@ export function SessionCommandsPanel({
 		firstToken.current = refreshToken;
 		if (active) void load(true);
 	}, [refreshToken, load, active]);
+	// While the hub stream is live the timer is slow: a frame that changes this row re-reads the settings at once.
+	useRowChangeRefetch(session, active, () => void load(true));
 
 	const run = async () => {
 		if (busyRef.current || phaseRef.current !== "idle" || !confirming || confirming.sessionId !== sessionId) {
@@ -271,6 +274,11 @@ export function SessionCommandsPanel({
 			if (mine !== epoch.current) return;
 			// From here on only a read that starts after this point can say what the command did.
 			barrier.current++;
+			if (done.outcome === "held") {
+				if (command.op === "compact") setInstructions("");
+				setNotice({ tone: "warn", text: done.message });
+				return;
+			}
 			if (done.outcome === "pending") {
 				// Acknowledged and still running: from here only the poll below ends it.
 				if (command.op === "compact") {

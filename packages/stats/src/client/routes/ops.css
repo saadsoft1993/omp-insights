@@ -337,6 +337,35 @@
 	font-weight: 600;
 }
 
+/* Pause all people: one line under the status strip, buttons on the right. */
+.ops-pause {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px 16px;
+	padding: 10px 16px;
+	border: 1px solid var(--line-1);
+	border-radius: 12px;
+	background: var(--card);
+	font-size: 13px;
+}
+
+.ops-pause-text {
+	display: grid;
+	flex: 1 1 260px;
+	gap: 2px;
+}
+
+.ops-pause-actions .hub-controls {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+
+.ops-pause .hub-notice {
+	flex: 1 1 100%;
+}
+
 /* Dialogs. */
 .ops-confirm {
 	display: grid;

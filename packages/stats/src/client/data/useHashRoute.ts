@@ -35,7 +35,7 @@ export function parseHash(hash: string): HashRoute {
 			hubSession = raw;
 		}
 	}
-	const control = ["delivery", "aws", "sms"].includes(section);
+	const control = ["delivery", "aws", "sms", "settings"].includes(section);
 	let sub: string | null = null;
 	if (control && rest.join("/")) {
 		try {
@@ -50,7 +50,7 @@ export function parseHash(hash: string): HashRoute {
 	const machine = params.get("m");
 	const traceMachine = params.get("tm");
 	const extra: Record<string, string> = {};
-	if (control)
+	if (control || section === "projects")
 		params.forEach((value, key) => {
 			if (!["range", "s", "m", "tm"].includes(key)) extra[key] = value;
 		});
@@ -78,12 +78,12 @@ export function buildHash({
 }: HashRoute): string {
 	const sessionPart = session ? `&s=${encodeURIComponent(session)}` : "";
 	const selected = section === "sessions" && hubSession ? `/${encodeURIComponent(hubSession)}` : "";
-	const control = ["delivery", "aws", "sms"].includes(section);
+	const control = ["delivery", "aws", "sms", "settings"].includes(section);
 	const subPart = control && sub ? `/${encodeURIComponent(sub)}` : "";
 	const machinePart = machine ? `&m=${encodeURIComponent(machine)}` : "";
 	const traceMachinePart = traceMachine && session ? `&tm=${encodeURIComponent(traceMachine)}` : "";
 	const extra = new URLSearchParams();
-	if (control)
+	if (control || section === "projects")
 		for (const [key, value] of Object.entries(params)) {
 			if (!["range", "s", "m", "tm"].includes(key)) extra.set(key, value);
 		}

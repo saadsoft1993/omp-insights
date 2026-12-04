@@ -44,6 +44,17 @@ export interface PriorityResult {
 	applied?: Record<string, string>;
 }
 
+export interface LimitResult {
+	ok: boolean;
+	/** One machine: whether the cutoff routes traffic or only alerts. */
+	effect?: "routing" | "alert-only";
+	reason?: "single-account" | "no-policy" | "no-usage-data" | null;
+	/** Fleet: the outcome per machine id. */
+	applied?: Record<string, "ok" | "alert-only" | "pending" | "rejected">;
+	rejectedReason?: Record<string, string>;
+	warning?: string;
+}
+
 export class LoginError extends Error {
 	constructor(
 		message: string,
@@ -97,4 +108,22 @@ export const setPriority = ({
 		fleet ? "priority-fleet" : "priority",
 		fleet ? undefined : machine,
 		fleet ? { machine, credentialId, choice } : { credentialId, choice },
+	);
+export const setLimit = ({
+	machine,
+	credentialId,
+	cutoffPct,
+	enforce,
+	fleet,
+}: {
+	machine?: string;
+	credentialId: number;
+	cutoffPct: number | null;
+	enforce: boolean;
+	fleet: boolean;
+}) =>
+	request<LimitResult>(
+		fleet ? "limits-fleet" : "limits",
+		fleet ? undefined : machine,
+		fleet ? { machine, credentialId, cutoffPct, enforce } : { credentialId, cutoffPct, enforce },
 	);

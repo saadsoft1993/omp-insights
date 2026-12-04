@@ -2374,6 +2374,57 @@ button.bar-list-row:hover {
 	}
 }
 
+/* Pin control on each sidebar row: visible on hover/focus, always on pinned rows and touch screens. */
+.nav-row-wrap {
+	position: relative;
+}
+.nav-row-wrap[data-pinnable="true"] .nav-row {
+	padding-right: 34px;
+}
+.nav-pin {
+	position: absolute;
+	right: 6px;
+	top: 50%;
+	transform: translateY(-50%);
+	display: grid;
+	place-items: center;
+	width: 22px;
+	height: 22px;
+	border-radius: var(--r-control);
+	color: var(--ink-4);
+	opacity: 0;
+	transition:
+		opacity var(--dur-1) var(--ease),
+		color var(--dur-1) var(--ease);
+}
+.nav-row-wrap:hover .nav-pin,
+.nav-pin:focus-visible,
+.nav-pin[data-pinned="true"] {
+	opacity: 1;
+}
+.nav-pin[data-pinned="true"] {
+	color: var(--accent);
+}
+.nav-pin:hover {
+	background: var(--hover);
+	color: var(--ink-1);
+}
+@media (hover: none) {
+	.nav-pin {
+		opacity: 1;
+		width: 32px;
+		height: 32px;
+		right: 4px;
+	}
+	.nav-row-wrap[data-pinnable="true"] .nav-row {
+		padding-right: 44px;
+	}
+}
+.nav-pin-error {
+	color: var(--bad);
+	padding: 0 10px 8px;
+}
+
 /* Missing-machine notice sits under the page title, whatever order the page renders them in. */
 .page > .missing-machines + .page-header {
 	order: -1;

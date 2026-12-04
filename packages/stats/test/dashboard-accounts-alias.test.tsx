@@ -33,6 +33,7 @@ for (const alias of ["providers", "connections"]) {
 		vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
 			const url = String(input);
 			requests.push(url);
+			if (url.endsWith("/hub/me")) return Response.json({ owner: true });
 			if (url.includes("/accounts/flow")) return Response.json({ series: [], points: [] });
 			if (url.endsWith("/version"))
 				return Response.json({ hub: { commit: null, dirty: false, startedAt: 0 }, ui: null });

@@ -10,9 +10,17 @@ import {
 	hasRecurringTariff,
 } from "@oh-my-pi/pi-catalog/models";
 import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
+import * as path from "node:path";
 import { $envpos, getConfigRootDir, getStatsDbPath, VERSION } from "@oh-my-pi/pi-utils";
 import { ChunkedInsert } from "./chunked-insert";
-import { classifyAgentType, type ParseSessionResult, readResetFork, type SessionParserState } from "./parser";
+import type { StoredCoverage } from "./ingest-coverage";
+import {
+	classifyAgentType,
+	isRunArtifactName,
+	type ParseSessionResult,
+	readResetFork,
+	type SessionParserState,
+} from "./parser";
 import { ensureRollupSchema, getDailyActivityFromRollup } from "./rollup";
 import {
 	mergeRanges,
@@ -462,19 +470,6 @@ function initializeStatsDatabase(database: Database): void {
 			PRIMARY KEY (session_file, tool_call_id)
 		) WITHOUT ROWID;
 
-		-- What each transcript last did, for the Live page's subagent rows. Never tool arguments.
-		CREATE TABLE IF NOT EXISTS transcript_activity (
-			session_file TEXT PRIMARY KEY,
-			parent TEXT,
-			last_at INTEGER,
-			tool_name TEXT,
-			tool_intent TEXT,
-			tool_at INTEGER,
-			exit_at INTEGER,
-			exit_reason TEXT,
-			yielded_at INTEGER
-		) WITHOUT ROWID;
-		CREATE INDEX IF NOT EXISTS idx_transcript_activity_last ON transcript_activity(last_at);
 		-- Snapcompact compactions: the session's context estimate before and after each one.
 		CREATE TABLE IF NOT EXISTS snapcompact_compactions (
 			session_file TEXT NOT NULL,
@@ -505,9 +500,26 @@ function initializeStatsDatabase(database: Database): void {
 		CREATE INDEX IF NOT EXISTS idx_tool_approvals_tool_requested ON tool_approvals(tool_name, requested_at);
 		CREATE INDEX IF NOT EXISTS idx_tool_approvals_call ON tool_approvals(tool_call_id);
 		CREATE INDEX IF NOT EXISTS idx_tool_approvals_requested ON tool_approvals(requested_at);
+
+		-- What each transcript last did, for the Live page's subagent rows. Never tool arguments.
+		CREATE TABLE IF NOT EXISTS transcript_activity (
+			session_file TEXT PRIMARY KEY,
+			parent TEXT,
+			last_at INTEGER,
+			tool_name TEXT,
+			tool_intent TEXT,
+			tool_at INTEGER,
+			exit_at INTEGER,
+			exit_reason TEXT,
+			yielded_at INTEGER
+		) WITHOUT ROWID;
+		CREATE INDEX IF NOT EXISTS idx_transcript_activity_last ON transcript_activity(last_at);
 	`);
 
 	const offsetColumns = database.query("PRAGMA table_info(file_offsets)").all() as { name: string }[];
+	if (!offsetColumns.some(column => column.name === "coverage")) {
+		database.run("ALTER TABLE file_offsets ADD COLUMN coverage TEXT");
+	}
 	if (!offsetColumns.some(column => column.name === "parser_state")) {
 		database.run("ALTER TABLE file_offsets ADD COLUMN parser_state TEXT");
 	}
@@ -569,15 +581,30 @@ function initializeStatsDatabase(database: Database): void {
 	if (!messageColumns.some(column => column.name === "cost_unpriced")) {
 		database.run("ALTER TABLE messages ADD COLUMN cost_unpriced INTEGER NOT NULL DEFAULT 0");
 	}
-	// Rows ingested before these columns existed are filled by re-parsing.
+	// Off-transcript model calls (`model_usage` entries) keep their raw purpose;
+	// assistant messages stay NULL. Rows ingested before this column existed are
+	// all NULL until the `model_usage_purpose_v1` re-parse below rewrites them.
+	const addedPurpose = !messageColumns.some(column => column.name === "purpose");
+	if (addedPurpose) {
+		database.run("ALTER TABLE messages ADD COLUMN purpose TEXT");
+	}
+	// Rows ingested before this column existed are unattributed until the
+	// `messages_credential_id_v1` re-parse fills them from the session files.
 	if (!messageColumns.some(column => column.name === "credential_id")) {
 		database.run("ALTER TABLE messages ADD COLUMN credential_id INTEGER");
 	}
+	// Rows ingested before this column existed read as assistant turns until the
+	// `messages_usage_purpose_v1` re-parse marks their housekeeping calls.
 	if (!messageColumns.some(column => column.name === "usage_purpose")) {
 		database.run("ALTER TABLE messages ADD COLUMN usage_purpose TEXT");
 	}
-	if (!messageColumns.some(column => column.name === "purpose")) {
-		database.run("ALTER TABLE messages ADD COLUMN purpose TEXT");
+	// This fork stored the off-transcript purpose in `usage_purpose` before `purpose` existed; the parser
+	// writes the same value to both. Copy it once, at the moment the column appears, so rows whose
+	// transcripts are gone still attribute to their side channel. The rollup is derived from `messages`,
+	// so drop its stamp and let it rebuild.
+	if (addedPurpose) {
+		database.run("UPDATE messages SET purpose = usage_purpose WHERE purpose IS NULL AND usage_purpose IS NOT NULL");
+		database.run("DELETE FROM meta WHERE key = 'rollup_version'");
 	}
 	if (!messageColumns.some(column => column.name === "stop_reason_present")) {
 		database.run("ALTER TABLE messages ADD COLUMN stop_reason_present INTEGER");
@@ -690,6 +717,43 @@ function initializeStatsDatabase(database: Database): void {
 	reparseModifiedSince(database, MODEL_USAGE_PURPOSE_BACKFILL_KEY, MODEL_USAGE_SINCE_MS);
 	reparseModifiedSince(database, TOOL_APPROVALS_BACKFILL_KEY, TOOL_APPROVALS_SINCE_MS);
 	ensureRollupSchema(database);
+	purgeRunArtifactRows(database);
+}
+
+/**
+ * Remove rows an earlier build ingested from omp 19 run-artifact journals
+ * (`changes.jsonl`), which it mistook for subagent transcripts. Idempotent and
+ * cheap: candidates come from the small `file_offsets` / `transcript_activity`
+ * tables, and only files whose basename is a run artifact are touched. Runs
+ * after {@link ensureRollupSchema} so the dirty-marking triggers are current:
+ * deleting `messages` / `tool_calls` rows marks their hours and sessions dirty
+ * and the rollups recompute from what is left.
+ */
+function purgeRunArtifactRows(database: Database): void {
+	const files = database
+		.query<{ session_file: string }, []>(
+			"SELECT session_file FROM file_offsets UNION SELECT session_file FROM transcript_activity",
+		)
+		.all()
+		.map(row => row.session_file)
+		.filter(file => isRunArtifactName(path.basename(file)));
+	if (files.length === 0) return;
+	database.transaction(() => {
+		for (const file of files) {
+			for (const table of [
+				"messages",
+				"user_messages",
+				"tool_calls",
+				"file_offsets",
+				"transcript_activity",
+				"session_rollup",
+				"session_dirty",
+				...SPOTLIGHT_TABLES.toReversed(),
+			]) {
+				database.query(`DELETE FROM ${table} WHERE session_file = ?`).run(file);
+			}
+		}
+	})();
 }
 
 function hasBillableCost(cost: ModelCost): boolean {
@@ -1035,6 +1099,8 @@ export interface FileOffset {
 	offset: number;
 	lastModified: number;
 	parserState?: SessionParserState;
+	/** Corruption found in the whole file when the cursor was written; absent when clean or unknown. */
+	coverage?: StoredCoverage;
 }
 
 interface FileOffsetRow {
@@ -1042,6 +1108,25 @@ interface FileOffsetRow {
 	offset: number;
 	last_modified: number;
 	parser_state: string | null;
+	coverage: string | null;
+}
+
+function decodeCoverage(text: string | null): StoredCoverage | undefined {
+	if (!text) return undefined;
+	try {
+		const value = JSON.parse(text) as Partial<StoredCoverage> | null;
+		if (
+			typeof value?.malformedLines === "number" &&
+			Number.isInteger(value.malformedLines) &&
+			value.malformedLines > 0 &&
+			typeof value.incompleteTrailing === "boolean"
+		) {
+			return { malformedLines: value.malformedLines, incompleteTrailing: value.incompleteTrailing };
+		}
+	} catch {
+		/* Unreadable coverage is dropped; the file is re-read if it changes. */
+	}
+	return undefined;
 }
 
 function decodeFileOffset(row: FileOffsetRow): FileOffset {
@@ -1054,7 +1139,7 @@ function decodeFileOffset(row: FileOffsetRow): FileOffset {
 			/* A missing cursor is reconstructed from the transcript. */
 		}
 	}
-	return { offset: row.offset, lastModified: row.last_modified, parserState };
+	return { offset: row.offset, lastModified: row.last_modified, parserState, coverage: decodeCoverage(row.coverage) };
 }
 
 /** Read one persisted cursor for callers inspecting an individual transcript. */
@@ -1062,7 +1147,7 @@ export function getFileOffset(sessionFile: string): FileOffset | null {
 	if (!db) return null;
 	const row = db
 		.query<FileOffsetRow, [string]>(
-			"SELECT session_file, offset, last_modified, parser_state FROM file_offsets WHERE session_file = ?",
+			"SELECT session_file, offset, last_modified, parser_state, coverage FROM file_offsets WHERE session_file = ?",
 		)
 		.get(sessionFile);
 	return row ? decodeFileOffset(row) : null;
@@ -1075,7 +1160,7 @@ export function getFileOffsets(sessionFiles: string[]): Map<string, FileOffset> 
 	const placeholders = sessionFiles.map(() => "?").join(",");
 	const rows = db
 		.query<FileOffsetRow, string[]>(
-			`SELECT session_file, offset, last_modified, parser_state FROM file_offsets WHERE session_file IN (${placeholders})`,
+			`SELECT session_file, offset, last_modified, parser_state, coverage FROM file_offsets WHERE session_file IN (${placeholders})`,
 		)
 		.all(...sessionFiles);
 	for (const row of rows) offsets.set(row.session_file, decodeFileOffset(row));
@@ -1090,14 +1175,21 @@ export function setFileOffset(
 	offset: number,
 	lastModified: number,
 	parserState?: SessionParserState,
+	coverage?: StoredCoverage | null,
 ): void {
 	if (!db) return;
 
 	const stmt = db.query(`
-		INSERT OR REPLACE INTO file_offsets (session_file, offset, last_modified, parser_state)
-		VALUES (?, ?, ?, ?)
+		INSERT OR REPLACE INTO file_offsets (session_file, offset, last_modified, parser_state, coverage)
+		VALUES (?, ?, ?, ?, ?)
 	`);
-	stmt.run(sessionFile, offset, lastModified, parserState ? JSON.stringify(parserState) : null);
+	stmt.run(
+		sessionFile,
+		offset,
+		lastModified,
+		parserState ? JSON.stringify(parserState) : null,
+		coverage ? JSON.stringify(coverage) : null,
+	);
 }
 
 /**
@@ -1331,7 +1423,7 @@ export function applySessionParseResults(sessions: ParsedSession[]): {
 		);
 		for (const { sessionFile, result } of sessions) {
 			if (!result.parserState) continue;
-			setFileOffset(sessionFile, result.newOffset, result.parserState.mtimeMs, result.parserState);
+			setFileOffset(sessionFile, result.newOffset, result.parserState.mtimeMs, result.parserState, result.coverage);
 			const activity = result.activity;
 			if (!activity) continue;
 			const fromStart = result.activityFromStart === true;

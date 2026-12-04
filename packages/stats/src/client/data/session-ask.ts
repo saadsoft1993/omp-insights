@@ -5,6 +5,7 @@
  */
 import { ApiError } from "../api";
 import { HubError, hubFetch, hubPost } from "./hub";
+import { hubPostStepUp } from "./stepup";
 
 export type AskFieldType = "radio" | "checkbox" | "select" | "text" | "textarea" | "number" | "date";
 
@@ -27,12 +28,22 @@ export interface AskField {
 	allowOther: boolean;
 }
 
+/** One piece of the question's own explanation, in the order the agent wrote it. Drawn as plain text, never HTML. */
+export type AskBlock =
+	| { kind: "text"; text: string }
+	| { kind: "heading"; text: string }
+	| { kind: "list"; ordered: boolean; items: string[] }
+	| { kind: "table"; header: string[]; rows: string[][] }
+	| { kind: "code"; text: string }
+	| { kind: "image" }
+	| { kind: "field"; name: string };
+
 export type HubAsk =
 	| { open: false }
 	| { open: true; askId: string; tooLarge: true }
 	/** The form can't be shown faithfully here: only its text, when the hub has it. */
 	| { open: true; unsupported: true; reason: string | null; text: string | null }
-	| { open: true; askId: string; fields: AskField[]; tooLarge?: false };
+	| { open: true; askId: string; fields: AskField[]; layout: AskBlock[] | null; tooLarge?: false };
 
 /** Form state: arrays for checkboxes and multiple selects, text for everything else. */
 export type AskValues = Record<string, string | string[]>;
@@ -63,15 +74,23 @@ export interface MessageAdmission {
 	accepted?: true;
 	delivery?: "started" | "queued";
 	duplicate?: true;
+	/** A person's text the owner has to read first: `outcome: "held"`, with the hub's own words in `message`. */
+	outcome?: "held";
+	message?: string;
 }
 
 /** Where one message stands once the page stops asking. */
 export type Delivery =
 	| { state: "delivered"; duplicate: boolean; delivery?: "started" | "queued" }
 	| { state: "failed"; reason: string }
-	| { state: "unconfirmed" };
+	| { state: "unconfirmed" }
+	/** Kept for the owner to read; nothing reached the session. */
+	| { state: "held"; message: string };
+
+export const HELD_TEXT = "This will be read before it goes to the session. Nothing has been sent yet.";
 
 export function readDelivery(raw: MessageAdmission): Delivery | "pending" {
+	if (raw.outcome === "held") return { state: "held", message: raw.message ?? HELD_TEXT };
 	if (raw.state === "pending") return "pending";
 	if (raw.state === "failed") return { state: "failed", reason: raw.reason ?? "no reason given" };
 	// "unknown" or anything unexpected.
@@ -213,7 +232,42 @@ export function parseAsk(raw: unknown): HubAsk | null {
 			allowOther: f.allowOther === true && (f.type === "radio" || f.type === "checkbox"),
 		});
 	}
-	return { open: true, askId: r.askId, fields };
+	return { open: true, askId: r.askId, fields, layout: parseLayout(r.layout, fields) };
+}
+
+const isStrings = (v: unknown): v is string[] => Array.isArray(v) && v.every(x => typeof x === "string");
+
+/** The layout, defensively: blocks of an unknown shape are dropped; nothing usable gives null (fields alone). */
+function parseLayout(raw: unknown, fields: readonly AskField[]): AskBlock[] | null {
+	if (!Array.isArray(raw)) return null;
+	const names = new Set(fields.map(f => f.name));
+	const out: AskBlock[] = [];
+	for (const item of raw as unknown[]) {
+		if (typeof item !== "object" || item === null) continue;
+		const b = item as Record<string, unknown>;
+		switch (b.kind) {
+			case "text":
+			case "heading":
+			case "code":
+				if (typeof b.text === "string") out.push({ kind: b.kind, text: b.text });
+				break;
+			case "list":
+				if (typeof b.ordered === "boolean" && isStrings(b.items))
+					out.push({ kind: "list", ordered: b.ordered, items: b.items });
+				break;
+			case "table":
+				if (isStrings(b.header) && Array.isArray(b.rows) && b.rows.every(isStrings))
+					out.push({ kind: "table", header: b.header, rows: b.rows as string[][] });
+				break;
+			case "image":
+				out.push({ kind: "image" });
+				break;
+			case "field":
+				if (typeof b.name === "string" && names.has(b.name)) out.push({ kind: "field", name: b.name });
+				break;
+		}
+	}
+	return out.length > 0 ? out : null;
 }
 
 /** Checkboxes and multiple selects hold a list. */
@@ -341,6 +395,22 @@ export function sendSessionMessage(
 	return hubPost(sessionPath(sessionId, "message"), { ...body }, machine);
 }
 
+/** The longest answer the hub takes for a crew decision. */
+export const MAX_CREW_ANSWER_CHARS = 4000;
+
+/**
+ * Answers a decision the crew supervisor holds: the hub words it as "The owner answers <key>: <text>" for the session.
+ * The hub wants a step-up code for it, so this goes through the shared confirmation dialog (`hubPostStepUp`); it
+ * rejects with `StepUpCancelledError` when the dialog is closed.
+ */
+export function answerCrewDecision(
+	sessionId: string,
+	body: { key: string; text: string },
+	machine: string | undefined,
+): Promise<{ state: "admitted" | "pending"; messageId?: string }> {
+	return hubPostStepUp(sessionPath(sessionId, "crew-answer"), { ...body }, machine);
+}
+
 /** Why the message can't be sent, or null (counted in UTF-16 units, as the hub and plugin count). */
 export function messageProblem(text: string): string | null {
 	if (text.trim() === "") return "Type a message.";
@@ -404,6 +474,7 @@ export const UNCONFIRMED_TEXT = "Not confirmed; check the session before sending
 /** The line shown for a finished delivery. */
 export function deliveryText(result: Delivery, what: "message" | "answer"): string {
 	const noun = what === "answer" ? "Answer" : "Message";
+	if (result.state === "held") return result.message;
 	if (result.state === "failed") return `Failed: ${result.reason}`;
 	if (result.state === "unconfirmed") return UNCONFIRMED_TEXT;
 	if (result.duplicate) return `${noun} was already delivered earlier; it was not sent again.`;

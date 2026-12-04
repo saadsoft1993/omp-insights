@@ -1,7 +1,6 @@
 import { useMemo, useState } from "react";
 import { Chart, Sparkline, type ChartSeries } from "../../charts";
-import { getHubReport } from "../../data/hub";
-import { useQuery } from "../../data/query";
+import { useHubReport } from "../../data/hub-report";
 import {
 	Badge,
 	Card,
@@ -17,6 +16,7 @@ import {
 	type Column,
 } from "../../ui";
 import type { ControlCenterRouteProps } from "../controlCenter";
+import { SavedCopyNotice } from "../SavedCopyNotice";
 import {
 	addDays,
 	awsModel,
@@ -69,14 +69,12 @@ const amountColumn = <T,>(key: string, header: string, fn: (r: T) => number): Co
 const tableEmpty = <EmptyState title="No data" />;
 
 export default function AwsRoute({ active, params, setParams }: ControlCenterRouteProps) {
-	const query = useQuery(["hub-report", "aws"], ({ signal }) => getHubReport<AwsData>("aws", signal), {
-		enabled: active,
-		scope: "local",
-	});
+	const query = useHubReport<AwsData>("aws", active);
 	const notBuilt = !!query.error && /404|not built yet/i.test(query.error.message);
 	return (
 		<div className="page aws-page">
 			<PageHeader title="AWS costs" description="Usage before credits, billed amounts and resource estimates." />
+			<SavedCopyNotice savedAt={query.savedAt} failed={query.savedFailed} />
 			{notBuilt && !query.data ? (
 				<EmptyState title="Report not built yet" hint="The AWS report has not been built on this hub." />
 			) : (

@@ -19,6 +19,7 @@ import type {
 	SessionSummary,
 	ToolDashboardStats,
 } from "../types";
+import { normalizeGain, normalizeOverview } from "./payload-compat";
 import { compareSessionEnd } from "./session-rows";
 
 export type MachineAnswer<T> = { machine: string; data: T };
@@ -49,11 +50,6 @@ function weighted(a: number | null, an: number, b: number | null, bn: number): n
 	return left + right ? ((a ?? 0) * left + (b ?? 0) * right) / (left + right) : null;
 }
 
-/** Sum that stays null only when neither machine reported a value. */
-function sumNullable(a: number | null | undefined, b: number | null | undefined): number | null {
-	return a == null && b == null ? null : (a ?? 0) + (b ?? 0);
-}
-
 const aggregateFields = [
 	"totalRequests",
 	"successfulRequests",
@@ -73,10 +69,12 @@ const aggregateFields = [
 ];
 function mergeAggregate<T extends AggregatedStats>(a: T, b: T): T {
 	const r = add(a, b, aggregateFields);
-	r.totalAiuNano = sumNullable(a.totalAiuNano, b.totalAiuNano);
 	r.avgDuration = weighted(a.avgDuration, a.durationN, b.avgDuration, b.durationN);
 	r.avgTtft = weighted(a.avgTtft, a.ttftN, b.avgTtft, b.ttftN);
 	r.avgTokensPerSecond = weighted(a.avgTokensPerSecond, a.tpsN, b.avgTokensPerSecond, b.tpsN);
+	// Unknown on one machine and known on another is the known amount; unknown on both stays unknown.
+	r.totalAiuNano =
+		a.totalAiuNano == null && b.totalAiuNano == null ? null : (a.totalAiuNano ?? 0) + (b.totalAiuNano ?? 0);
 	const prompt = r.totalInputTokens + r.totalCacheReadTokens;
 	r.cacheRate = prompt ? r.totalCacheReadTokens / prompt : 0;
 	r.errorRate = r.totalRequests ? r.failedRequests / r.totalRequests : 0;
@@ -88,27 +86,36 @@ function mergeAggregate<T extends AggregatedStats>(a: T, b: T): T {
 const key = (...parts: unknown[]) => JSON.stringify(parts);
 const byTime = <T extends { timestamp: number }>(a: T, b: T) => a.timestamp - b.timestamp;
 
-const attributionFields = [
-	"totalRequests",
-	"totalInputTokens",
-	"totalOutputTokens",
-	"totalCacheReadTokens",
-	"totalCacheWriteTokens",
-	"totalCost",
-];
-export function mergeOverview(answers: OverviewStats[]): OverviewStats {
+export function mergeOverview(rawAnswers: OverviewStats[]): OverviewStats {
+	const answers = rawAnswers.map(normalizeOverview);
 	return {
 		overall: answers.map(x => x.overall).reduce(mergeAggregate),
 		byAgentType: group(
 			answers.flatMap(x => x.byAgentType),
 			x => x.agentType,
-			(a, b) => add(a, b, attributionFields),
+			(a, b) =>
+				add(a, b, [
+					"totalRequests",
+					"totalInputTokens",
+					"totalOutputTokens",
+					"totalCacheReadTokens",
+					"totalCacheWriteTokens",
+					"totalCost",
+				]),
 		),
 		bySideChannel: group(
-			answers.flatMap(x => x.bySideChannel ?? []),
+			answers.flatMap(x => x.bySideChannel),
 			x => key(x.category, x.decision),
-			(a, b) => add(a, b, attributionFields),
-		),
+			(a, b) =>
+				add(a, b, [
+					"totalRequests",
+					"totalInputTokens",
+					"totalOutputTokens",
+					"totalCacheReadTokens",
+					"totalCacheWriteTokens",
+					"totalCost",
+				]),
+		).sort((a, b) => b.totalRequests - a.totalRequests),
 		timeSeries: group(
 			answers.flatMap(x => x.timeSeries),
 			x => String(x.timestamp),
@@ -218,15 +225,10 @@ function mergeGainTotals(a: GainSourceTotals, b: GainSourceTotals): GainSourceTo
 	r.reductionPercent = r.originalBytes ? r.savedBytes / r.originalBytes : null;
 	return r;
 }
-/** Overall totals: a machine whose savings have no known original size (null with hits) keeps the fleet's null. */
-function mergeGainOverall(a: GainSourceTotals, b: GainSourceTotals): GainSourceTotals {
-	const r = mergeGainTotals(a, b);
-	const unknown = (t: GainSourceTotals) => t.hits > 0 && t.reductionPercent === null;
-	return unknown(a) || unknown(b) ? { ...r, outputBytes: 0, originalBytes: 0, reductionPercent: null } : r;
-}
-export function mergeGain(answers: HomeAnswer<GainDashboardStats>[]): GainDashboardStats {
+export function mergeGain(rawAnswers: HomeAnswer<GainDashboardStats>[]): GainDashboardStats {
+	const answers = rawAnswers.map(x => ({ ...x, data: normalizeGain(x.data) }));
 	return {
-		overall: answers.map(x => x.data.overall).reduce(mergeGainOverall),
+		overall: answers.map(x => x.data.overall).reduce(mergeGainTotals),
 		bySource: {
 			snapcompact: answers.map(x => x.data.bySource.snapcompact).reduce(mergeGainTotals),
 			compaction: answers.map(x => x.data.bySource.compaction).reduce(mergeGainTotals),
@@ -386,7 +388,6 @@ export function mergeProviders(
 					"tpsN",
 				]),
 				models: Math.max(a.models, b.models),
-				totalAiuNano: sumNullable(a.totalAiuNano, b.totalAiuNano),
 				avgTokensPerSecond: weighted(a.avgTokensPerSecond, a.tpsN, b.avgTokensPerSecond, b.tpsN),
 			}),
 		),

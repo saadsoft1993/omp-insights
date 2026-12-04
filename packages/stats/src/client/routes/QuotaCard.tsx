@@ -4,12 +4,15 @@ import { fleetQueryState, useFleetQuery } from "../data/fleet-query";
 import { getHubQuota, type HubQuota, type HubQuotaAccount } from "../data/hub";
 import { accountProblem, noBackupNotes, providerName, quotaHeadline, span, windowView } from "../data/hub-view";
 import { parseHash } from "../data/useHashRoute";
+import { useHubStreamLive } from "../data/hub-stream-state";
 import { useQuery } from "../data/query";
 import { Badge, ErrorState } from "../ui";
 import "./hub.css";
 import { plainHubReason } from "./ops-common";
 
 const REFRESH_MS = 30_000;
+/** While the hub stream is live the page is told what changed; quota is only re-read this often. */
+const STREAM_LIVE_POLL_MS = 60_000;
 
 function AccountRow({ account, now }: { account: HubQuotaAccount; now: number }) {
 	const problem = accountProblem(account);
@@ -129,9 +132,10 @@ export function QuotaView({
  */
 export function QuotaCard({ active, wide }: { active: boolean; wide: boolean }) {
 	const all = useSelectedMachine() === ALL_MACHINES;
+	const streamLive = useHubStreamLive();
 	const quota = useQuery(["hub-quota"], ({ signal }) => getHubQuota(concreteMachine() ?? "", signal), {
 		enabled: active && !all,
-		pollMs: REFRESH_MS,
+		pollMs: streamLive ? STREAM_LIVE_POLL_MS : REFRESH_MS,
 	});
 	const fleetQuota = useFleetQuery(
 		["hub-quota"],
@@ -141,7 +145,7 @@ export function QuotaCard({ active, wide }: { active: boolean; wide: boolean }) 
 			return { machine, data };
 		},
 		answers => answers,
-		{ enabled: active && all, pollMs: REFRESH_MS },
+		{ enabled: active && all, pollMs: streamLive ? STREAM_LIVE_POLL_MS : REFRESH_MS },
 	);
 	if (all) {
 		// Every machine definitively failed (a held machine is reconnecting, not failed): one line with Try again,

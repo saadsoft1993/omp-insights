@@ -1,0 +1,110 @@
+.fd-form {
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+}
+
+.fd-field {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	min-width: 0;
+	margin: 0;
+	padding: 0;
+	border: 0;
+}
+
+.fd-field label,
+.fd-field legend {
+	color: var(--ink-1);
+	font-size: 12.5px;
+	font-weight: 600;
+}
+
+.fd-field input[type="text"],
+.fd-field select {
+	min-height: 36px;
+	padding: 6px 10px;
+	border: 1px solid var(--line-2);
+	border-radius: var(--r-ctl, 8px);
+	background: var(--card);
+	color: var(--ink-1);
+	font: inherit;
+}
+
+.fd-field input[aria-invalid="true"] {
+	border-color: var(--bad);
+}
+
+.fd-hint {
+	margin: 0;
+	color: var(--ink-3);
+	font-size: 12px;
+}
+
+.fd-error {
+	margin: 0;
+	color: var(--bad);
+	font-size: 12px;
+}
+
+.fd-choices {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 16px;
+}
+
+.fd-choice {
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+	min-height: 32px;
+	font-weight: 500;
+}
+
+.fd-choice-block {
+	display: flex;
+	flex-direction: column;
+}
+
+.fd-command pre {
+	margin: 0;
+	padding: 10px 12px;
+	border: 1px solid var(--line-2);
+	border-radius: var(--r-ctl, 8px);
+	background: var(--card);
+	color: var(--ink-1);
+	font-size: 12px;
+	white-space: pre-wrap;
+	word-break: break-all;
+	user-select: text;
+}
+
+.fd-command pre[data-placeholder="true"] {
+	color: var(--ink-3);
+	font-family: inherit;
+}
+
+.fd-notice {
+	margin: 0;
+	font-size: 12.5px;
+	color: var(--ink-2);
+}
+
+.fd-notice[data-tone="ok"] {
+	color: var(--ok);
+}
+
+.fd-notice[data-tone="bad"] {
+	color: var(--bad);
+}
+
+.fd-notice[data-tone="warn"],
+.fd-warning {
+	color: var(--warn);
+}
+
+.fd-warning {
+	margin: 0;
+	font-size: 12.5px;
+}

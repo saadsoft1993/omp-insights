@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { getHubReport, getHubReportPart, getHubReports } from "../../data/hub";
+import { useMemo, useState } from "react";
+import { getHubReportPart, getHubReports } from "../../data/hub";
+import { useHubReport } from "../../data/hub-report";
 import { useQuery } from "../../data/query";
 import { Card, PageHeader, Segmented, Table, type Column } from "../../ui";
 import type { ControlCenterRouteProps } from "../controlCenter";
+import { SavedCopyNotice } from "../SavedCopyNotice";
 import { ConfirmRunModal } from "./ConfirmRunModal";
 import {
 	STAGES,
@@ -23,15 +25,20 @@ import { TimelineView } from "./TimelineView";
 import { TicketsView } from "./TicketsView";
 import { FiltersBar } from "./FiltersBar";
 import { MrsView } from "./MrsView";
+import { getSmsPart } from "./parts";
 import { OverviewStats } from "./OverviewStats";
 import "./sms.css";
 
 type Report = {
 	group_url: string;
 	synced_at: string;
+	/** Names the parts directory this report was published with; absent in reports from before generations. */
+	generation?: string;
+	subtask_total?: number;
 	next_sync_hours: number;
 	issues: Issue[];
-	mrs: MergeRequest[];
+	/** Absent from a current report (loaded as the `mrs` part when its tab opens); inline in older ones. */
+	mrs?: MergeRequest[];
 	milestones: { title: string; due: string | null }[];
 	timeline: {
 		as_of: string;
@@ -40,7 +47,8 @@ type Report = {
 		next: Issue[];
 		next_milestone: string;
 	} | null;
-	plan: PlanData;
+	/** Absent from a current report (loaded as the `plan` part when its tab opens); inline in older ones. */
+	plan?: PlanData;
 	history: { at: string; open: number; closed: number; by_status: Record<string, number> }[];
 };
 type Environment = {
@@ -69,6 +77,30 @@ const TABS = [
 	["mrs", "Merge requests"],
 ].map(([value, label]) => ({ value, label }));
 const label = (s: string) => s.replaceAll("-", " ").replace(/\b\w/g, c => c.toUpperCase());
+/** What a tab shows while its part of the report is not there: the saved-copy note, the error, or Loading. */
+function PartStatus({
+	what,
+	error,
+	retry,
+	saved,
+}: {
+	what: string;
+	error: Error | null;
+	retry: () => void;
+	saved: boolean;
+}) {
+	if (error)
+		return (
+			<p role="alert">
+				{error.message}{" "}
+				<button className="btn" onClick={retry}>
+					Try again
+				</button>
+			</p>
+		);
+	if (saved) return <p role="status">The saved copy does not include the {what}; they load once the hub answers.</p>;
+	return <p role="status">Loading {what}…</p>;
+}
 function Progress({
 	items,
 	field,
@@ -164,7 +196,7 @@ function Environments({ active }: { active: boolean }) {
 	const query = useQuery(
 		["hub-report", "sms", "envs"],
 		({ signal }) => getHubReportPart<Record<string, Environment>>("sms", "envs", signal),
-		{ enabled: active, scope: "local" },
+		{ enabled: active, scope: "local", live: false },
 	);
 	if (query.error) return <p role="alert">{query.error.message}</p>;
 	if (!query.data) return <p>Loading environments…</p>;
@@ -224,20 +256,56 @@ export default function SmsRoute({ active, sub, params, setParams, setSub, setCo
 		enabled: active,
 		scope: "local",
 		pollMs: 60000,
+		live: false,
 	});
-	const report = useQuery(["hub-report", "sms"], ({ signal }) => getHubReport<Report>("sms", signal), {
-		enabled: active,
-		scope: "local",
-	});
-	const mtime = meta.data?.reports.find(r => r.id === "sms")?.mtime;
-	const previous = useRef<number | null | undefined>(undefined);
-	useEffect(() => {
-		if (mtime !== undefined && previous.current !== undefined && mtime !== previous.current) report.refetch();
-		if (mtime !== undefined) previous.current = mtime;
-	}, [mtime, report.refetch]);
+	const report = useHubReport<Report>("sms", active);
 	const filters = useMemo(() => parseFilters(params), [params]);
-	const list = useMemo(() => report.data?.issues.filter(i => matches(i, filters)) || [], [report.data, filters]);
-	const mrs = useMemo(() => report.data?.mrs.filter(m => mrMatches(m, filters)) || [], [report.data, filters]);
+	const wantSubtasks = filters.levels.has("sub-task");
+	const syncedAt = report.data?.synced_at;
+	const generation = report.data?.generation;
+	const refreshReport = report.refetch;
+	const subtasks = useQuery(
+		["hub-report", "sms", "subtasks", syncedAt, generation],
+		({ signal }) => getSmsPart<Issue[]>("subtasks", signal, generation, refreshReport),
+		{
+			enabled: active && wantSubtasks && !!report.data && report.savedAt === null,
+			scope: "local",
+			live: false,
+			retain: false,
+		},
+	);
+	// Tab-only parts: an older report carries them inline and nothing is fetched; a current one loads each
+	// part when its tab opens (never from a saved copy, which has no hub to ask).
+	const fromHub = !!report.data && report.savedAt === null;
+	const inlineMrs = Array.isArray(report.data?.mrs) ? (report.data?.mrs ?? null) : null;
+	const inlinePlan = Array.isArray(report.data?.plan?.nodes) ? (report.data?.plan ?? null) : null;
+	const mrsPart = useQuery(
+		["hub-report", "sms", "mrs", syncedAt, generation],
+		async ({ signal }) => {
+			const value = await getSmsPart<MergeRequest[]>("mrs", signal, generation, refreshReport);
+			if (!Array.isArray(value))
+				throw new Error("The merge request list came back in a shape this page cannot read.");
+			return value;
+		},
+		{ enabled: active && tab === "mrs" && fromHub && !inlineMrs, scope: "local", live: false, retain: false },
+	);
+	const planPart = useQuery(
+		["hub-report", "sms", "plan", syncedAt, generation],
+		async ({ signal }) => {
+			const value = await getSmsPart<PlanData>("plan", signal, generation, refreshReport);
+			if (!Array.isArray(value?.nodes)) throw new Error("The plan came back in a shape this page cannot read.");
+			return value;
+		},
+		{ enabled: active && tab === "plan" && fromHub && !inlinePlan, scope: "local", live: false, retain: false },
+	);
+	const allMrs = inlineMrs ?? mrsPart.data;
+	const plan = inlinePlan ?? planPart.data;
+	const allIssues = useMemo(
+		() => (!report.data ? [] : subtasks.data ? [...report.data.issues, ...subtasks.data] : report.data.issues),
+		[report.data, subtasks.data],
+	);
+	const list = useMemo(() => allIssues.filter(i => matches(i, filters)), [allIssues, filters]);
+	const mrs = useMemo(() => allMrs?.filter(m => mrMatches(m, filters)) ?? [], [allMrs, filters]);
 	const [confirm, setConfirm] = useState(false);
 	const [notice, setNotice] = useState("");
 	const drill = (field: SelectField, value: string) => {
@@ -278,6 +346,7 @@ export default function SmsRoute({ active, sub, params, setParams, setSub, setCo
 			<div className="sms-scroll">
 				<Segmented value={tab} options={TABS} onChange={setSub} />
 			</div>
+			<SavedCopyNotice savedAt={report.savedAt} failed={report.savedFailed} />
 			{report.error && <p role="alert">{report.error.message}</p>}
 			{!data && <p>Loading report…</p>}
 			{data && (
@@ -285,22 +354,42 @@ export default function SmsRoute({ active, sub, params, setParams, setSub, setCo
 					{!["plan", "timeline", "envs"].includes(tab) && (
 						<>
 							<FiltersBar
-								all={data.issues}
-								mrs={data.mrs}
+								all={allIssues}
+								subtasksLoaded={!!subtasks.data}
+								mrs={allMrs ?? []}
 								milestones={data.milestones}
 								filters={filters}
 								onChange={f => setParams(serializeFilters(f))}
 								mr={tab === "mrs"}
 							/>
-							<p>
-								{tab === "mrs" ? mrs.length : list.length} of{" "}
-								{tab === "mrs" ? data.mrs.length : data.issues.length} match
-							</p>
+							{(tab !== "mrs" || allMrs) && (
+								<p>
+									{tab === "mrs" ? mrs.length : list.length} of{" "}
+									{tab === "mrs"
+										? allMrs!.length
+										: data.issues.length + (subtasks.data?.length ?? data.subtask_total ?? 0)}{" "}
+									match
+								</p>
+							)}
+							{tab !== "mrs" && wantSubtasks && !subtasks.data && !subtasks.error && (
+								<p role="status">Loading sub-tasks…</p>
+							)}
+							{tab !== "mrs" && subtasks.error && <p role="alert">{subtasks.error.message}</p>}
 						</>
 					)}
 					{tab === "envs" && <Environments active={active} />}
 					{tab === "timeline" && <TimelineView data={data.timeline} />}
-					{tab === "plan" && <PlanView data={data.plan} issues={data.issues} />}
+					{tab === "plan" &&
+						(plan ? (
+							<PlanView data={plan} />
+						) : (
+							<PartStatus
+								what="plan"
+								error={planPart.error}
+								retry={planPart.refetch}
+								saved={report.savedAt !== null}
+							/>
+						))}
 					{tab === "board" && (
 						<Board
 							items={list}
@@ -309,9 +398,25 @@ export default function SmsRoute({ active, sub, params, setParams, setSub, setCo
 						/>
 					)}
 					{tab === "tickets" && <TicketsView items={list} />}
-					{tab === "mrs" && (
-						<MrsView items={mrs} tab={params.mrtab || "all"} setTab={mrtab => setParams({ mrtab })} />
-					)}
+					{tab === "mrs" &&
+						(allMrs ? (
+							<MrsView
+								items={mrs}
+								tab={params.mrtab || "all"}
+								setTab={mrtab => setParams({ mrtab })}
+								syncedAt={data.synced_at}
+								generation={data.generation}
+								refreshReport={refreshReport}
+								live={report.savedAt === null}
+							/>
+						) : (
+							<PartStatus
+								what="merge requests"
+								error={mrsPart.error}
+								retry={mrsPart.refetch}
+								saved={report.savedAt !== null}
+							/>
+						))}
 					{(["epics", "milestones", "repos"] as string[]).includes(tab) && (
 						<Card title={label(tab)}>
 							<Progress

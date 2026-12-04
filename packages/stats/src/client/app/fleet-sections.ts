@@ -19,6 +19,7 @@ export const ALL_MODE_SECTIONS: ReadonlySet<DashboardSection> = new Set<Dashboar
 	"flow",
 	"devices",
 	"alerts",
+	"digest",
 	"machines",
 	"sessions",
 	"history",

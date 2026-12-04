@@ -20,6 +20,7 @@ const row: SessionSummary = {
 	firstMessage: null,
 	parentSession: null,
 	continuationOf: null,
+	runKind: "interactive",
 	missing: false,
 	startedAt: 100,
 	endedAt: 200,
@@ -227,7 +228,8 @@ describe("Old sessions page", () => {
 			),
 		);
 		clearQueryCache();
-		await settle(5200);
+		// One failed poll behind rows on screen is not news; the second in a row is.
+		await settle(10_400);
 		const rowText = (title: string) => text(byText(view.container, "tr", title)!);
 		for (const title of ["Recent", "Old"]) {
 			expect(rowText(title)).toContain("—");

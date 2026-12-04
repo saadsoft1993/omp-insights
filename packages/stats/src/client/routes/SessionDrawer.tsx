@@ -1,7 +1,13 @@
-import { type FormEvent, useState } from "react";
+import { type FormEvent, type ReactNode, useState } from "react";
+import { useFleet } from "../app/machine";
+import { usePrincipal } from "../data/me";
+import { TAILNET_NOTE, useCfRemote, useListenerScope } from "../data/listener-scope";
+import { useRowChangeRefetch } from "../data/row-refetch";
+import { useQuery } from "../data/query";
 import { formatCost } from "../data/formatters";
 import {
 	forceKillHubSession,
+	getSessionInfo,
 	type HubSession,
 	type HubSessionInfo,
 	type HubSessionsMachine,
@@ -26,23 +32,17 @@ import { projectFolder, sessionStatus, terminalAccess } from "../data/session-vi
 import { Drawer, Modal, StatusCell } from "../ui";
 import { ago, type Notice, NoticeLine } from "./hub-common";
 import { CapabilityCheckContext } from "./CapabilityChecking";
+import { ShareDialog } from "./settings/GrantsTab";
 import { type PlanNotesControl, PlanReviewPanel } from "./PlanReviewPanel";
+import { NotesJobLine, type NotesJob } from "./PlanNotesJobs";
 import { SessionAskPanel } from "./SessionAskPanel";
 import { SessionCommandsPanel } from "./SessionCommandsPanel";
 import { SessionInstructionsPanel } from "./SessionInstructionsPanel";
 import { SessionMessagePanel } from "./SessionMessagePanel";
+import { SessionSummary } from "./SessionSummary";
 import { TerminalPanel } from "./TerminalPanel";
 
-type Tab = "session" | "plan" | "terminal" | "instructions";
-
-/** One approve-with-notes request the page follows, shown in its session's drawer. */
-export interface NotesJob {
-	state: "pending" | "done";
-	tone: "ok" | "bad" | "warn";
-	text: string;
-	/** Not settled when the page stopped waiting: the request a read-only "Check again" follows. */
-	recheck?: { instanceId: string; requestId: string; machine: string | undefined };
-}
+export type Tab = "summary" | "controls" | "plan" | "terminal" | "instructions";
 
 function home(path: string): string {
 	return path.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~");
@@ -69,9 +69,11 @@ export function SessionDrawer({
 	onOpen,
 	onChanged,
 	onEnded,
+	onShared,
 	notesJob,
 	startNotes,
 	onRecheckNotes,
+	attention,
 }: {
 	session: HubSession;
 	now: number;
@@ -83,21 +85,36 @@ export function SessionDrawer({
 	onOpen: (session: HubSession, view: boolean) => void;
 	onChanged: () => void;
 	onEnded: (notice: Notice) => void;
+	/** The owner shared this session with someone: the page says so. */
+	onShared: (notice: Notice) => void;
 	notesJob: NotesJob | null;
 	onRecheckNotes: () => void;
+	/** A strip at the top of the drawer, above every tab: what the session waits on you for. Null: none. */
+	attention?: (view: { tab: Tab; showSummary: () => void }) => ReactNode;
 	startNotes: (
 		session: HubSession,
 		request: { reviewId: string; choice: NotesChoice; notes: string; role?: string },
 	) => Promise<void>;
 }) {
-	const status = sessionStatus(s);
+	const status = sessionStatus(s, down !== null);
 	const waiting = terminalWaiting(s);
 	const terminal = terminalAccess(s, machineName);
 	const terminalOn = terminal.on;
-	const [tab, setTab] = useState<Tab>(s.planReview ? "plan" : "session");
+	const [tab, setTab] = useState<Tab>("summary");
 	const [wide, setWide] = useState(false);
-	const [info, setInfo] = useState<HubSessionInfo | null>(null);
+	const [fedInfo, setInfo] = useState<HubSessionInfo | null>(null);
 	const [sent, setSent] = useState(0);
+	// Through Cloudflare the commands panel is not offered (its route is refused there), so the session's settings that the
+	// question form and the summary need come from `session-info` on its own.
+	const cf = useListenerScope() === "cf";
+	const cfRemote = useCfRemote(s);
+	const cfInfo = useQuery(
+		["session-info", s.machine ?? "", s.sessionId ?? ""],
+		({ signal }) => getSessionInfo(s.sessionId ?? "", signal, s.machine),
+		{ enabled: cf && active && !down && Boolean(s.sessionId), pollMs: 60_000, scope: "local", retain: false },
+	);
+	useRowChangeRefetch(s, cf && active && !down && Boolean(s.sessionId), cfInfo.refetch);
+	const info = fedInfo ?? (cf ? (cfInfo.data ?? null) : null);
 	const version = useHubVersion(s.machine, active && !down);
 	const caps = version.data ?? null;
 	const capability = (name: Parameters<typeof capabilityState>[1]) => (down ? "unknown" : capabilityState(caps, name));
@@ -108,18 +125,32 @@ export function SessionDrawer({
 		unavailable: locked,
 	};
 	const ctl = useManage(s, onChanged, onEnded);
+	// Only the owner shares. The scope is this one session on its own machine; without either id there is none to name.
+	const principal = usePrincipal();
+	const fleet = useFleet();
+	const shareMachine = s.machine ?? fleet?.find(machine => machine.self)?.id;
+	const shareScope = s.sessionId && shareMachine ? `session:${shareMachine}/${s.sessionId}` : null;
+	const canShare = principal.kind === "owner" && shareScope !== null && !down && !cf;
+	const [sharing, setSharing] = useState(false);
 	const controls = sessionControls(s);
 	const place = herdrPlace(s);
 	const isPublic = s.relay === "public";
 	const oldPlugin = s.control === false;
 	const tabs: { id: Tab; label: string; flag: boolean }[] = [
-		{ id: "session", label: "Session", flag: Boolean(s.inputRequired) || waiting?.kind === "oauth" },
+		{ id: "summary", label: "Summary", flag: Boolean(s.inputRequired) || Boolean(s.planReview) || waiting !== null },
+		{ id: "controls", label: "Controls", flag: false },
 		...(s.planReview ? [{ id: "plan" as const, label: "Plan to approve", flag: true }] : []),
-		// Always listed: when the terminal can't be read, the tab says why instead of disappearing.
-		{ id: "terminal", label: "Terminal", flag: terminalOn && waiting !== null },
-		{ id: "instructions", label: "Instructions", flag: false },
+		// Always listed: when the terminal can't be read, the tab says why instead of disappearing. Not through Cloudflare:
+		// the terminal and the instruction files are refused there.
+		...(cf
+			? []
+			: [
+					{ id: "terminal" as const, label: "Terminal", flag: terminalOn && waiting !== null },
+					{ id: "instructions" as const, label: "Instructions", flag: false },
+				]),
 	];
-	const shown: Tab = tabs.some(t => t.id === tab) ? tab : "session";
+	const shown: Tab = tabs.some(t => t.id === tab) ? tab : "summary";
+	const strip = attention?.({ tab: shown, showSummary: () => setTab("summary") }) ?? null;
 	const notes: PlanNotesControl = {
 		capability: capability("planNotes"),
 		machineName,
@@ -146,6 +177,11 @@ export function SessionDrawer({
 					</span>
 				}
 			>
+				{strip && (
+					<div className="sd-attn" role="region" aria-label="Waiting for you">
+						{strip}
+					</div>
+				)}
 				<div className="sd-head">
 					<div className="sd-meta">
 						{s.model?.id && <span>{s.model.provider ? `${s.model.provider}/${s.model.id}` : s.model.id}</span>}
@@ -161,59 +197,73 @@ export function SessionDrawer({
 						</span>
 						{s.relayConnected === false && <span data-tone="bad">relay offline</span>}
 					</div>
-					<div className="sd-actions">
-						<button
-							type="button"
-							className="btn"
-							data-variant="primary"
-							disabled={openOff !== null}
-							title={openOff ?? "Open in a new tab with full control"}
-							onClick={() => onOpen(s, false)}
-						>
-							Open &amp; control
-						</button>
-						<button
-							type="button"
-							className="btn"
-							disabled={openOff !== null}
-							title={openOff ?? "Open read-only in a new tab"}
-							onClick={() => onOpen(s, true)}
-						>
-							Watch
-						</button>
-						<button
-							type="button"
-							className="btn"
-							disabled={locked !== null || !controls.rename.enabled || ctl.pending !== null}
-							title={locked ?? controls.rename.reason ?? "Change this session's name"}
-							aria-expanded={ctl.renaming}
-							onClick={ctl.openRename}
-						>
-							Rename
-						</button>
-						{controls.showStop && !down && (
+					{cf ? (
+						<p className="sd-hint">Open, rename, stop and end sessions from the tailnet.</p>
+					) : (
+						<div className="sd-actions">
 							<button
 								type="button"
 								className="btn"
-								disabled={!controls.stop.enabled || ctl.pending !== null}
-								title={controls.stop.reason ?? "Interrupt the running turn; the session stays open"}
-								onClick={ctl.stop}
+								data-variant="primary"
+								disabled={openOff !== null}
+								title={openOff ?? "Open in a new tab with full control"}
+								onClick={() => onOpen(s, false)}
 							>
-								{ctl.pending === "Stop" ? "Stopping…" : "Stop"}
+								Open &amp; control
 							</button>
-						)}
-						<button
-							type="button"
-							className="btn"
-							data-variant="danger"
-							disabled={locked !== null || !controls.kill.enabled || ctl.pending !== null}
-							title={locked ?? controls.kill.reason ?? "End this session's omp process"}
-							onClick={ctl.openKill}
-						>
-							Kill…
-						</button>
-					</div>
-					{ctl.renaming && (
+							<button
+								type="button"
+								className="btn"
+								disabled={openOff !== null}
+								title={openOff ?? "Open read-only in a new tab"}
+								onClick={() => onOpen(s, true)}
+							>
+								Watch
+							</button>
+							<button
+								type="button"
+								className="btn"
+								disabled={locked !== null || !controls.rename.enabled || ctl.pending !== null}
+								title={locked ?? controls.rename.reason ?? "Change this session's name"}
+								aria-expanded={ctl.renaming}
+								onClick={ctl.openRename}
+							>
+								Rename
+							</button>
+							{controls.showStop && !down && (
+								<button
+									type="button"
+									className="btn"
+									disabled={!controls.stop.enabled || ctl.pending !== null}
+									title={controls.stop.reason ?? "Interrupt the running turn; the session stays open"}
+									onClick={ctl.stop}
+								>
+									{ctl.pending === "Stop" ? "Stopping…" : "Stop"}
+								</button>
+							)}
+							{canShare && (
+								<button
+									type="button"
+									className="btn"
+									title="Give someone you added access to this session"
+									onClick={() => setSharing(true)}
+								>
+									Share…
+								</button>
+							)}
+							<button
+								type="button"
+								className="btn"
+								data-variant="danger"
+								disabled={locked !== null || !controls.kill.enabled || ctl.pending !== null}
+								title={locked ?? controls.kill.reason ?? "End this session's omp process"}
+								onClick={ctl.openKill}
+							>
+								Kill…
+							</button>
+						</div>
+					)}
+					{ctl.renaming && !cf && (
 						<form className="sd-rename" onSubmit={ctl.rename}>
 							<input
 								type="text"
@@ -249,18 +299,7 @@ export function SessionDrawer({
 						</form>
 					)}
 					<NoticeLine notice={ctl.notice} />
-					{notesJob && (
-						<div className="sd-row">
-							<p className="sd-result" data-tone={notesJob.tone} role="status">
-								{notesJob.text}
-							</p>
-							{notesJob.recheck && (
-								<button type="button" className="btn" data-size="sm" onClick={onRecheckNotes}>
-									Check again
-								</button>
-							)}
-						</div>
-					)}
+					<NotesJobLine job={notesJob} onRecheck={onRecheckNotes} />
 				</div>
 				<div className="sd-tabs" role="tablist" aria-label="Session sections">
 					{tabs.map(t => (
@@ -282,17 +321,47 @@ export function SessionDrawer({
 					))}
 				</div>
 				<div className="sd-body" role="tabpanel">
-					{/* The Session tab stays mounted (hidden) so its settings keep up with terminal sends. */}
-					<div className="sd-body" hidden={shown !== "session"}>
+					{/* Summary and Controls stay mounted (hidden): typed answers survive tab switches and the settings keep up with terminal sends. */}
+					<div className="sd-body" hidden={shown !== "summary"}>
+						<SessionSummary
+							session={s}
+							now={now}
+							machineName={machineName}
+							down={Boolean(down)}
+							active={active && shown === "summary"}
+							capability={capability("sessionBrief")}
+							goal={info?.goal?.objective ?? null}
+							askPanel={
+								s.inputRequired && s.sessionId
+									? brief => (
+											<SessionAskPanel
+												session={s}
+												machineName={machineName}
+												capability={capability("askAnswer")}
+												interruptMode={info ? (info.interruptMode ?? null) : undefined}
+												locked={locked}
+												waitingText={waitingText(s, now)}
+												onOpen={() => onOpen(s, false)}
+												onChanged={onChanged}
+												brief={brief}
+											/>
+										)
+									: null
+							}
+							onReviewPlan={() => setTab("plan")}
+							onOpenTerminal={terminalOn && !cf ? () => setTab("terminal") : null}
+						/>
+					</div>
+					<div className="sd-body" hidden={shown !== "controls"}>
 						{down && (
-							<div className="sd-callout" data-tone="bad" role="status">
+							<div className="sd-callout" data-anchor="" data-tone="bad" role="status">
 								<b>{machineName} is unreachable</b>
 								{down.staleSince ? ` since ${new Date(down.staleSince).toLocaleTimeString()}` : ""}. This is the
 								session's last known state; every control is off until the machine answers.
 							</div>
 						)}
 						{oldPlugin && !down && (
-							<div className="sd-callout" data-tone="info">
+							<div className="sd-callout" data-anchor="" data-tone="info">
 								<b>Older plugin.</b> {RESTART_FOR_CONTROLS} Kill still works. To restart: Kill, then run{" "}
 								<code className="mono">omp --resume</code> in <span className="mono">{home(s.cwd ?? "")}</span>.
 							</div>
@@ -300,65 +369,7 @@ export function SessionDrawer({
 						{s.planControl === "restart_needed" && !down && (
 							<p className="hub-warn">{terminalOn ? RESTART_FOR_PLAN_OR_TERMINAL : RESTART_FOR_PLAN}</p>
 						)}
-						{s.inputRequired && s.sessionId && (
-							<SessionAskPanel
-								session={s}
-								machineName={machineName}
-								capability={capability("askAnswer")}
-								interruptMode={info ? (info.interruptMode ?? null) : undefined}
-								locked={locked}
-								waitingText={waitingText(s, now)}
-								onOpen={() => onOpen(s, false)}
-								onChanged={onChanged}
-							/>
-						)}
-						{waiting?.kind === "oauth" && (
-							<div className="sd-callout" data-tone="accent" role="status">
-								<b>Waiting on login.</b> The terminal shows a sign-in prompt:{" "}
-								<span className="mono">{waiting.line}</span>
-								<p>
-									Finish the sign-in in the browser it opened, then paste the code in the Terminal tab, or at
-									the Mac.
-								</p>
-								{terminalOn && (
-									<div className="sd-row">
-										<button
-											type="button"
-											className="btn"
-											data-size="sm"
-											data-variant="primary"
-											onClick={() => setTab("terminal")}
-										>
-											Open the terminal
-										</button>
-									</div>
-								)}
-							</div>
-						)}
-						{waiting && waiting.kind !== "oauth" && (
-							<div className="sd-callout" data-tone="accent" role="status">
-								<b>Waiting in terminal:</b> <span className="mono">{waiting.line}</span>
-								<p>Detected from the screen; answer it in the Terminal tab or with Open &amp; control.</p>
-							</div>
-						)}
-						{s.planReview && (
-							<div className="sd-callout" data-tone="accent" role="status">
-								<b>Plan to approve:</b> {s.planReview.title} · opened{" "}
-								{ago(Date.parse(s.planReview.openedAt), now) || "just now"}
-								<div className="sd-row">
-									<button
-										type="button"
-										className="btn"
-										data-size="sm"
-										data-variant="primary"
-										onClick={() => setTab("plan")}
-									>
-										Review the plan
-									</button>
-								</div>
-							</div>
-						)}
-						<section className="sd-sec" aria-label="Session facts">
+						<section className="sd-sec" data-anchor="" aria-label="Session facts">
 							<h3>Session</h3>
 							<dl className="sd-grid">
 								<dt>Project</dt>
@@ -383,7 +394,13 @@ export function SessionDrawer({
 								<dd>{s.startedAt ? new Date(s.startedAt).toLocaleString() : "Unknown"}</dd>
 							</dl>
 						</section>
-						{s.sessionId && (
+						{cf && s.sessionId && !down && (
+							<section className="sd-sec" data-anchor="" aria-label="Instructions">
+								<h3>Send a message</h3>
+								<p className="sd-hint">{TAILNET_NOTE}</p>
+							</section>
+						)}
+						{!cf && s.sessionId && (
 							<SessionMessagePanel
 								session={s}
 								machineName={machineName}
@@ -392,7 +409,7 @@ export function SessionDrawer({
 								locked={locked ?? (oldPlugin ? RESTART_FOR_COMMANDS : null)}
 							/>
 						)}
-						{s.sessionId && !down && (
+						{!cf && s.sessionId && !down && (
 							<SessionCommandsPanel
 								session={s}
 								onChanged={onChanged}
@@ -425,7 +442,8 @@ export function SessionDrawer({
 							{down && (
 								<p className="hub-warn">{machineName} is unreachable; answer the plan once it is back.</p>
 							)}
-							{s.planControl === "supported" && s.sessionId && !down && (
+							{cfRemote && <p className="sd-hint">{TAILNET_NOTE}</p>}
+							{!cfRemote && s.planControl === "supported" && s.sessionId && !down && (
 								<PlanReviewPanel session={s} onChanged={onChanged} notes={notes} />
 							)}
 						</>
@@ -498,6 +516,16 @@ export function SessionDrawer({
 					)}
 					<NoticeLine notice={ctl.killNotice} />
 				</Modal>
+				{sharing && shareScope !== null && (
+					<ShareDialog
+						scope={shareScope}
+						onClose={() => setSharing(false)}
+						onDone={text => {
+							setSharing(false);
+							onShared({ tone: "ok", text });
+						}}
+					/>
+				)}
 			</Drawer>
 		</CapabilityCheckContext.Provider>
 	);
@@ -573,7 +601,11 @@ function useManage(s: HubSession, onChanged: () => void, onEnded: (notice: Notic
 			void run("Rename", async () => {
 				const r = await renameHubSession(sessionId, newName, machine);
 				setRenaming(false);
-				setNotice({ tone: "ok", text: `Renamed to “${r.name ?? newName.trim()}”.` });
+				setNotice(
+					r.outcome === "held"
+						? { tone: "warn", text: r.message }
+						: { tone: "ok", text: `Renamed to “${r.name ?? newName.trim()}”.` },
+				);
 			});
 		},
 		kill: () =>

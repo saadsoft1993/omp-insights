@@ -13,6 +13,11 @@ export const REQUEST_COST_COLUMN: Column<MessageStats> = {
 	render: row => <span className="num">{formatMessageCost(row, 4)}</span>,
 };
 
+/** The machine a merged fleet row came from; plain rows have none. */
+function machineOf(row: MessageStats): string | undefined {
+	return (row as MessageStats & { machine?: string }).machine;
+}
+
 /** A dense request log, newest first, where clicking a stored request opens it. */
 export function RequestTable({
 	rows,
@@ -30,12 +35,8 @@ export function RequestTable({
 	return (
 		<Table
 			rows={rows}
-			rowKey={row =>
-				`${(row as MessageStats & { machine?: string }).machine ?? ""}:${row.id ?? `${row.sessionFile}:${row.entryId}`}`
-			}
-			onRowClick={row =>
-				row.id !== undefined && onRequestClick(row.id, (row as MessageStats & { machine?: string }).machine)
-			}
+			rowKey={row => `${machineOf(row) ?? ""}:${row.id ?? `${row.sessionFile}:${row.entryId}`}`}
+			onRowClick={row => row.id !== undefined && onRequestClick(row.id, machineOf(row))}
 			columns={columns}
 			initialSort={{ key: "time", dir: "desc" }}
 			limit={limit}

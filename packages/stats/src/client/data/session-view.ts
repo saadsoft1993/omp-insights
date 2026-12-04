@@ -1,4 +1,5 @@
 /** How the live-sessions table reads a hub session row (pure, so it is tested without a DOM). */
+import { type CueClock, machineCue, machineStateOf } from "../app/machine-state";
 import type { HubSession, HubSessionsMachine, HubTerminalReason } from "./hub";
 import { needsYou, terminalWaiting } from "./plan-review";
 
@@ -14,9 +15,13 @@ export interface SessionStatus {
 	live: boolean;
 }
 
-/** Last known, waiting on login, needs you, working (also while its subagents run), idle, unknown. */
-export function sessionStatus(s: HubSession): SessionStatus {
-	if (s.stale) return { label: "Last known", tone: "neutral", dot: "neutral", live: false };
+/**
+ * Last known (only for a machine that is unreachable: `down`, which defaults to the row's own `stale` when the machine's
+ * health is not known), waiting on login, needs you, working (also while its subagents run), idle, unknown. A row held
+ * from a machine that just missed answers keeps its real label; the table only dims it.
+ */
+export function sessionStatus(s: HubSession, down: boolean = s.stale === true): SessionStatus {
+	if (down) return { label: "Last known", tone: "neutral", dot: "neutral", live: false };
 	if (terminalWaiting(s)?.kind === "oauth")
 		return { label: "Waiting on login", tone: "warn", dot: "warn", live: true };
 	if (needsYou(s)) return { label: "Needs you", tone: "warn", dot: "warn", live: true };
@@ -26,8 +31,8 @@ export function sessionStatus(s: HubSession): SessionStatus {
 	return { label: "Unknown", tone: "neutral", dot: "neutral", live: false };
 }
 
-export function isWorking(s: HubSession): boolean {
-	return !s.stale && (s.busy === true || (s.agentsRunning ?? 0) > 0);
+export function isWorking(s: HubSession, down: boolean = s.stale === true): boolean {
+	return !down && (s.busy === true || (s.agentsRunning ?? 0) > 0);
 }
 
 /** What `#/sessions/<id>` names: omp's session id (the one alerts carry), else the Collab instance. */
@@ -77,21 +82,42 @@ export function providerColor(provider: string | null | undefined): string {
 	return PROVIDER_COLOR[provider ?? ""] ?? "#6c6c74";
 }
 
-/** Matches name, folder, workspace, machine and model, case-insensitively. */
+/**
+ * Matches name, folder, workspace, machine, model and crew details, case-insensitively. A crew supervisor also
+ * matches on its lanes and queued tasks, so a match on a child keeps the supervisor listed.
+ */
 export function matchesFilter(s: HubSession, query: string, machineName: string): boolean {
 	const q = query.trim().toLowerCase();
 	if (!q) return true;
-	return [s.sessionName, s.cwd, s.workspace, machineName, s.model?.id, s.herdr?.tab, s.herdr?.workspace]
+	const crew = s.crew;
+	const lanes = crew?.role === "supervisor" ? crew.summary.lanes : [];
+	const queued = crew?.role === "supervisor" ? crew.summary.queued : [];
+	return [
+		s.sessionName,
+		s.cwd,
+		s.workspace,
+		machineName,
+		s.model?.id,
+		s.herdr?.tab,
+		s.herdr?.workspace,
+		crew?.run,
+		crew?.name,
+		crew?.title,
+		crew?.duty,
+		...lanes.flatMap(l => [l.name, l.title, l.duty]),
+		...queued.flatMap(t => [t.id, t.title, t.duty]),
+	]
 		.filter(Boolean)
 		.some(value => String(value).toLowerCase().includes(q));
 }
 
 /** "1 needs you · 3 working · 2 idle" over the rows shown. */
-export function countsLine(rows: readonly HubSession[]): string {
-	const needs = rows.filter(s => !s.stale && needsYou(s)).length;
-	const working = rows.filter(s => !needsYou(s) && isWorking(s)).length;
-	const idle = rows.filter(s => !s.stale && !needsYou(s) && !isWorking(s)).length;
-	const stale = rows.filter(s => s.stale).length;
+export function countsLine(rows: readonly HubSession[], machines?: readonly HubSessionsMachine[]): string {
+	const isDown = (s: HubSession) => (machines ? machineDown(s, machines) !== null : s.stale === true);
+	const needs = rows.filter(s => !isDown(s) && needsYou(s)).length;
+	const working = rows.filter(s => !needsYou(s) && isWorking(s, isDown(s))).length;
+	const idle = rows.filter(s => !isDown(s) && !needsYou(s) && !isWorking(s, false)).length;
+	const stale = rows.filter(isDown).length;
 	return [
 		needs ? `${needs} need${needs === 1 ? "s" : ""} you` : null,
 		`${working} working`,
@@ -112,14 +138,21 @@ export function machineDown(
 	machines: readonly HubSessionsMachine[] | undefined,
 ): HubSessionsMachine | null {
 	const m = machines?.find(item => item.id === s.machine);
-	if (m) return m.ok ? null : m;
+	if (m) return machineStateOf(m) === "unreachable" ? m : null;
 	return s.stale ? { id: s.machine ?? "", name: s.machine ?? "This machine", ok: false } : null;
 }
 
-/** The hub holds the machine through its grace period: reachable, but its rows are the last known state. */
+/**
+ * The hub holds the machine (or is still connecting to it): reachable, but its rows are the last known state. A machine
+ * that is only `quiet` (one missed try) is not held: it shows nothing.
+ */
 export function machineHeld(s: HubSession, machines: readonly HubSessionsMachine[] | undefined): boolean {
 	const m = machines?.find(item => item.id === s.machine);
-	return m !== undefined && m.ok && (m.stale === true || s.stale === true);
+	if (m === undefined) return false;
+	const state = machineStateOf(m);
+	if (state === "held" || state === "connecting") return true;
+	// An older hub sends no state: its row flag is the only sign.
+	return m.state === undefined && m.ok && s.stale === true;
 }
 
 /** The hub's own reason the terminal can't be read (`terminal.reason`). */
@@ -169,14 +202,19 @@ export function sessionsSubtitle(
 	rows: readonly HubSession[],
 	machines: readonly HubSessionsMachine[],
 	shown: number = rows.length,
+	clock?: CueClock,
 ): string {
-	const held = machines.filter(m => m.ok && m.stale === true);
-	const down = machines.filter(m => !m.ok);
+	const isHeld = (m: HubSessionsMachine) => ["held", "connecting"].includes(machineStateOf(m));
+	const held = machines.filter(isHeld);
+	const down = machines.filter(m => machineStateOf(m) === "unreachable");
 	const answered = machines.length - held.length - down.length;
 	let health: string | null = null;
 	if (held.length || down.length) {
 		if (machines.length === 1)
-			health = down.length ? `${machines[0].name} didn't answer` : `${machines[0].name}'s rows are last known`;
+			health = down.length
+				? `${machines[0].name} didn't answer`
+				: ((clock ? machineCue(machines[0].name, machines[0], clock)?.text : null) ??
+					`${machines[0].name}'s rows are last known`);
 		else if (answered === 0 && held.length === 0) health = "no machine answered";
 		else
 			health = [
@@ -187,5 +225,6 @@ export function sessionsSubtitle(
 				.filter(Boolean)
 				.join(" · ");
 	}
-	return `${[countsLine(rows), health].filter(Boolean).join(" · ")}.${shown ? " Click a row for its controls." : ""}`;
+	const inCrews = rows.filter(s => s.crew).length;
+	return `${[countsLine(rows, machines), inCrews ? `${inCrews} in crews` : null, health].filter(Boolean).join(" · ")}.${shown ? " Click a row for its controls." : ""}`;
 }

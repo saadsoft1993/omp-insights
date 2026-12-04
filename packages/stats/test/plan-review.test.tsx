@@ -15,6 +15,7 @@ import {
 	planErrorMessage,
 	RESTART_FOR_PLAN,
 } from "../src/client/data/plan-review";
+import { clearAnsweredForTests } from "../src/client/data/answered";
 import { PlanReviewPanel } from "../src/client/routes/PlanReviewPanel";
 import { SessionsRoute } from "../src/client/routes/SessionsRoute";
 import { all, byText, click, isDisabled, mount, settle, text, type, unmount } from "./helpers/memory-dom";
@@ -187,6 +188,18 @@ describe("plan review rules", () => {
 });
 
 describe("plan review panel", () => {
+	it("wraps the plan in a scrolling box only when compact", async () => {
+		mockHub({});
+		const h = mount();
+		await h.render(<PlanReviewPanel session={session()} onChanged={() => {}} compact />);
+		await settle();
+		expect(h.container.querySelector(".plan-scroll .plan-md")).not.toBeNull();
+		await h.render(<PlanReviewPanel session={session()} onChanged={() => {}} />);
+		await settle();
+		expect(h.container.querySelector(".plan-scroll")).toBeNull();
+		expect(h.container.querySelector(".plan-md")).not.toBeNull();
+	});
+
 	it("shows the title, path, note, markdown plan and the five options in order", async () => {
 		mockHub({});
 		const h = mount();
@@ -232,14 +245,19 @@ describe("plan review panel", () => {
 		]);
 		await confirm(await choose(h, "Approve and execute"));
 		expect(answers(calls)[0].body).toEqual({ reviewId: "rev-1", choice: "execute" });
+		// The mock keeps the same review open; the sent hold (10 s) would keep the controls off.
+		clearAnsweredForTests();
 
 		await type(select, "smol");
 		await confirm(await choose(h, "Approve and compact"));
 		expect(answers(calls)[1].body).toEqual({ reviewId: "rev-1", choice: "compact", role: "smol" });
+		clearAnsweredForTests();
 
 		await type(h.container.querySelector("textarea"), "tighten step 2");
 		await confirm(await choose(h, "Refine plan"));
 		expect(answers(calls)[2].body).toEqual({ reviewId: "rev-1", choice: "refine", feedback: "tighten step 2" });
+		clearAnsweredForTests();
+		await type(h.container.querySelector("textarea"), "again"); // a render after the hold is gone
 		await confirm(await choose(h, "Save and quit"));
 		expect(answers(calls)[3].body).toEqual({ reviewId: "rev-1", choice: "save" });
 	});
@@ -287,7 +305,9 @@ describe("plan review panel", () => {
 		release(json({ outcome: "accepted" }));
 		await settle();
 		expect(answers(calls)).toHaveLength(1);
-		expect(isDisabled(byText(h.container, ".plan-actions button", "Approve and execute"))).toBe(false);
+		// An accepted answer keeps the controls off and says so while the session closes the review (D5).
+		expect(isDisabled(byText(h.container, ".plan-actions button", "Approve and execute"))).toBe(true);
+		expect(text(h.container)).toContain("Your answer was sent");
 	});
 
 	it("gives each 409 code its own message", async () => {
@@ -444,7 +464,7 @@ describe("Sessions page with a plan review", () => {
 		return h;
 	}
 
-	it("pins it, opens its drawer on the plan tab, and offers the restart hint for old sessions", async () => {
+	it("pins it, opens its drawer on Summary with a way to the plan, and offers the restart hint for old sessions", async () => {
 		const sessions = [
 			session(),
 			session({ instanceId: "inst-2", sessionId: "sess-2", sessionName: "Old one", planControl: "restart_needed" }),
@@ -478,6 +498,9 @@ describe("Sessions page with a plan review", () => {
 		expect(text(h.body)).toContain(RESTART_FOR_PLAN);
 
 		await h.render(<SessionsRoute active selected="sess-1" onSelect={() => {}} />);
+		await settle();
+		expect(byText(h.body, "[role=tab]", "Summary")?.getAttribute("aria-selected")).toBe("true");
+		await click(byText(h.body, "button", "Review and approve"));
 		await settle();
 		expect(byText(h.body, "[role=tab]", "Plan to approve")?.getAttribute("aria-selected")).toBe("true");
 		expect(h.body.querySelector(".plan-review")).not.toBeNull();

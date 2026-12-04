@@ -1,0 +1,273 @@
+/* People & settings screens, My activity and the expiry banner. Built on the ops-page pieces; these are the forms and lists. */
+
+.access-tab {
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+	min-width: 0;
+}
+
+.access-toolbar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px 16px;
+}
+
+.access-toolbar > p {
+	margin: 0;
+	flex: 1 1 320px;
+}
+
+.access-subhead {
+	margin: 4px 0 0;
+	font-size: 13px;
+	font-weight: 600;
+	color: var(--ink-1);
+}
+
+.access-form,
+.access-scope,
+.access-issued {
+	display: grid;
+	gap: 12px;
+}
+
+.access-scope {
+	border: 0;
+	margin: 0;
+	padding: 0;
+	min-width: 0;
+}
+
+.access-scope > legend {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	overflow: hidden;
+	clip-path: inset(50%);
+}
+
+.access-field {
+	display: grid;
+	gap: 6px;
+	min-width: 0;
+}
+
+.access-field > label {
+	font-size: 12px;
+	font-weight: 500;
+	color: var(--ink-2);
+}
+
+.access-field .input {
+	width: 100%;
+}
+
+.access-hint,
+.access-error {
+	margin: 0;
+	font-size: 12px;
+}
+
+.access-error {
+	color: var(--bad);
+}
+
+.access-inline-form {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: flex-start;
+	gap: 12px;
+}
+
+.access-inline-form .access-field {
+	flex: 1 1 180px;
+}
+
+.access-inline-form > .btn {
+	margin-top: 22px;
+}
+
+.access-list {
+	margin: 0;
+	padding: 0;
+	list-style: none;
+	display: grid;
+	gap: 4px;
+}
+
+.access-chips {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px;
+}
+
+.access-perms {
+	display: grid;
+	gap: 8px;
+	margin: 0;
+	padding: 0;
+	border: 0;
+	max-height: 340px;
+	overflow-y: auto;
+}
+
+.access-perms > legend {
+	font-size: 12px;
+	font-weight: 500;
+	color: var(--ink-2);
+	margin-bottom: 6px;
+}
+
+.access-perm-hint {
+	display: block;
+	font-size: 12px;
+}
+
+.access-copy {
+	display: grid;
+	gap: 6px;
+}
+
+.access-copy-row {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	font-size: 12px;
+}
+
+.access-pre {
+	margin: 0;
+	padding: 8px 10px;
+	max-height: 220px;
+	overflow: auto;
+	border: 1px solid var(--line-1);
+	border-radius: var(--r-control);
+	background: var(--card);
+	font-family: var(--font-mono);
+	font-size: 12px;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+
+.access-group {
+	border: 1px solid var(--line-1);
+	border-radius: var(--r-control);
+	padding: 0 12px;
+}
+
+.access-group > summary {
+	cursor: pointer;
+	padding: 10px 0;
+	font-weight: 600;
+}
+
+.access-setting {
+	display: grid;
+	gap: 6px;
+	padding: 10px 0;
+	border-top: 1px solid var(--line-1);
+}
+
+.access-setting-head,
+.access-setting-foot {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px 12px;
+}
+
+.access-setting-label {
+	font-size: 13px;
+	font-weight: 500;
+}
+
+.access-setting .input {
+	width: 100%;
+	max-width: 520px;
+}
+
+.access-textarea {
+	height: auto;
+	padding: 6px 10px;
+	font-family: var(--font-mono);
+	font-size: 12px;
+}
+
+.access-choices {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px 14px;
+	margin: 0;
+	padding: 0;
+	border: 0;
+}
+
+.hub-notice[data-tone="warn"] {
+	background: var(--warn-soft);
+	color: var(--ink-1);
+}
+
+.expiry-banner {
+	display: grid;
+	gap: 6px;
+	margin-bottom: 12px;
+}
+
+.expiry-banner .hub-notice {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin: 0;
+}
+
+.held-item {
+	display: grid;
+	gap: 8px;
+	padding: 12px;
+	border: 1px solid var(--line-1);
+	border-radius: var(--r-control);
+	background: var(--card);
+}
+
+.held-head,
+.held-foot {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+}
+
+.held-foot {
+	justify-content: space-between;
+}
+
+.held-text {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	max-height: 320px;
+}
+
+.held-action {
+	display: grid;
+	gap: 4px;
+	margin: 0;
+}
+
+.held-action > div {
+	display: grid;
+	grid-template-columns: 110px 1fr;
+	gap: 8px;
+}
+
+.held-action dt {
+	color: var(--ink-3);
+}
+
+.held-action dd {
+	margin: 0;
+	overflow-wrap: anywhere;
+}

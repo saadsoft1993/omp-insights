@@ -4,7 +4,10 @@ import type { ParsedPlan } from "./plan-markdown-parser";
 
 const MAX_PLAN_CHARS = 256 * 1024;
 const MAX_DEPTH = 20;
+// Parse time, counted from when the worker script has loaded.
 const PARSE_TIMEOUT_MS = 1500;
+// The worker script must load within this; until then the text shows plain, without the note.
+const LOAD_TIMEOUT_MS = 20_000;
 
 function render(
 	node: RootContent,
@@ -138,7 +141,7 @@ function render(
 	}
 }
 
-export function PlanMarkdown({ content }: { content: string }) {
+export function PlanMarkdown({ content, label = "Plan" }: { content: string; label?: string }) {
 	const [parsed, setParsed] = useState<{ source: string; result: ParsedPlan | null } | null>(null);
 	useEffect(() => {
 		let worker: Worker;
@@ -153,6 +156,7 @@ export function PlanMarkdown({ content }: { content: string }) {
 			return;
 		}
 		let active = true;
+		let timer: ReturnType<typeof setTimeout>;
 		const finish = (result: ParsedPlan | null) => {
 			if (!active) return;
 			active = false;
@@ -160,8 +164,15 @@ export function PlanMarkdown({ content }: { content: string }) {
 			worker.terminate();
 			setParsed({ source: content, result });
 		};
-		const timer = setTimeout(() => finish(null), PARSE_TIMEOUT_MS);
-		worker.onmessage = event => finish(event.data?.ok === true ? (event.data.result as ParsedPlan) : null);
+		timer = setTimeout(() => finish(null), LOAD_TIMEOUT_MS);
+		worker.onmessage = event => {
+			if (event.data?.ready === true) {
+				clearTimeout(timer);
+				timer = setTimeout(() => finish(null), PARSE_TIMEOUT_MS);
+				return;
+			}
+			finish(event.data?.ok === true ? (event.data.result as ParsedPlan) : null);
+		};
 		worker.onerror = () => finish(null);
 		worker.onmessageerror = () => finish(null);
 		try {
@@ -182,7 +193,7 @@ export function PlanMarkdown({ content }: { content: string }) {
 	}, [content, parsed]);
 	const failed = parsed?.source === content && parsed.result === null;
 	return (
-		<div className="plan-md" tabIndex={0} aria-label="Plan">
+		<div className="plan-md" tabIndex={0} aria-label={label}>
 			{rendered ?? (
 				<>
 					{failed && <p>Shown as plain text (too complex to format)</p>}

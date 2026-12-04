@@ -10,15 +10,19 @@
  */
 
 import { createHash } from "node:crypto";
+import { dlopen, FFIType, ptr } from "bun:ffi";
+import * as fsSync from "node:fs";
+import { realpathSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { pricingPeerFor } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { getBundledModel, type GeneratedProvider } from "@oh-my-pi/pi-catalog/models";
 import { getSessionsDir, isEnoent } from "@oh-my-pi/pi-utils";
 import { initDb, isScheduledCatalogModel } from "./db";
-import { extractFolderFromPath, parseAllSessionEntries, resolveUsageTotal } from "./parser";
+import { extractFolderFromPath, isRunArtifactName, parseAllSessionEntries, resolveUsageTotal } from "./parser";
 import { getSessionRollups } from "./rollup";
 import type {
+	RunKind,
 	SessionEntry,
 	SessionSummary,
 	SessionTrace,
@@ -30,7 +34,16 @@ import type {
 } from "./types";
 
 /** Client-supplied path escaped the sessions root or is not a transcript. Maps to HTTP 400. */
-export class TracePathError extends Error {}
+/** `message` is safe to send to a client; `detail` (full paths) is for local logs only. */
+export class TracePathError extends Error {
+	constructor(
+		message: string,
+		readonly detail?: string,
+	) {
+		super(message);
+	}
+}
+const OUTSIDE_ROOT_MESSAGE = "session file is outside the sessions directory";
 /**
  * Trace payload schema/assembly revision, folded into the HTTP ETag. Bump when
  * span assembly changes so browsers don't revalidate stale cached bodies
@@ -87,6 +100,7 @@ interface EntryView {
 	title?: string;
 	parentSession?: string;
 	continuationOf?: string;
+	runKind?: string;
 	// session_init
 	agent?: string;
 	resolvedModel?: string;
@@ -178,24 +192,316 @@ interface TrackScan {
 // ---------------------------------------------------------------------------
 // Path containment + transcript IO
 
-/** Resolve a client-supplied transcript path, enforcing sessions-root containment. */
-function resolveSessionPath(fileParam: string): string {
+function containedIn(p: string, root: string): boolean {
+	const rel = path.relative(root, p);
+	return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+const canonicalRoots = new Map<string, string>();
+
+/**
+ * The sessions root with every link resolved, fixed on first use per configured spelling. All file I/O goes
+ * through it, so re-pointing the configured root's link later cannot move reads outside the validated tree.
+ */
+function canonicalRoot(root: string): string {
+	let real = canonicalRoots.get(root);
+	if (real === undefined) {
+		try {
+			real = realpathSync(root);
+		} catch {
+			return root;
+		}
+		canonicalRoots.set(root, real);
+	}
+	return real;
+}
+
+/** Test hook: forget the canonical roots so the next use resolves the root again. */
+export function resetCanonicalRootsForTests(): void {
+	canonicalRoots.clear();
+}
+
+/**
+ * The path to open for a transcript path spelled under the configured sessions root: the same file under the
+ * canonical root. Keep the configured spelling for DB keys, display and `classifyAgentType`.
+ */
+export function ioPath(displayPath: string): string {
+	const root = getSessionsDir();
+	const real = canonicalRoot(root);
+	if (real === root) return displayPath;
+	const rel = path.relative(root, displayPath);
+	if (!rel) return real;
+	if (rel.startsWith("..") || path.isAbsolute(rel)) return displayPath;
+	return path.join(real, rel);
+}
+
+/**
+ * Resolve a client-supplied transcript path, enforcing sessions-root containment. Returns the verified target
+ * spelled under the configured root (the display path); open it through {@link ioPath}.
+ */
+export function resolveSessionPath(fileParam: string): string {
+	const contained = containedIn;
 	const resolved = path.resolve(fileParam);
-	const rel = path.relative(getSessionsDir(), resolved);
-	if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
-		throw new TracePathError(`Path is outside the sessions directory: ${fileParam}`);
+	const root = getSessionsDir();
+	const realRoot = canonicalRoot(root);
+	// Callers hand back real paths, so either spelling of the root counts.
+	if (!contained(resolved, root) && !contained(resolved, realRoot)) {
+		throw new TracePathError(OUTSIDE_ROOT_MESSAGE, `Path is outside the sessions directory: ${fileParam}`);
 	}
 	const base = path.basename(resolved);
 	if (!base.endsWith(".jsonl") && !base.endsWith(".jsonl.gz")) {
-		throw new TracePathError(`Not a session transcript: ${fileParam}`);
+		throw new TracePathError("not a session transcript", `Not a session transcript: ${fileParam}`);
 	}
-	return resolved;
+	// A symlink inside the root must not lead outside it. A missing file keeps the lexical result so callers
+	// still map ENOENT to 404.
+	const underReal = contained(resolved, root) ? path.join(realRoot, path.relative(root, resolved)) : resolved;
+	let real: string;
+	try {
+		real = realpathSync(underReal);
+	} catch {
+		return resolved;
+	}
+	if (!contained(real, realRoot)) {
+		throw new TracePathError(
+			OUTSIDE_ROOT_MESSAGE,
+			`Refusing ${fileParam}: it is a symlink to ${real}, outside the sessions directory. Symlinks that leave the sessions directory (for example to another disk) are not followed.`,
+		);
+	}
+	return path.join(root, path.relative(realRoot, real));
+}
+
+/** A transcript opened and verified: every read goes through this one descriptor, never the pathname again. */
+export interface TranscriptHandle {
+	size: number;
+	mtimeMs: number;
+	ino: number;
+	readAll(): Promise<Uint8Array<ArrayBuffer>>;
+	readRange(start: number, end: number): Promise<Uint8Array<ArrayBuffer>>;
+}
+
+/** `struct vnode_fdinfowithpath`: a 24-byte proc_fileinfo, a 152-byte vnode_info, then the 1024-byte path. */
+const DARWIN_VNODE_FDINFO_SIZE = 1200;
+const DARWIN_VNODE_FDINFO_PATH_OFFSET = 176;
+const DARWIN_PROC_PIDFDVNODEPATHINFO = 2;
+
+type FdPathResolver = (fd: number) => string | null;
+let darwinProcPidFdInfo:
+	| ((pid: number, fd: number, flavor: number, buffer: number, size: number) => number)
+	| null
+	| undefined;
+
+/**
+ * The path the kernel reports for an open descriptor, taken from the descriptor's own vnode rather than by
+ * walking a pathname again. macOS: `proc_pidfdinfo(PROC_PIDFDVNODEPATHINFO)` (libproc, an ordinary non-variadic
+ * call, where `fcntl(F_GETPATH)` would pass its pointer in the variadic slot, which Apple arm64 reads from the
+ * stack). Linux: `/proc/self/fd/<fd>`. Anywhere else, or on any failure, null: callers fail closed.
+ */
+const kernelFdPath: FdPathResolver = fd => {
+	try {
+		if (process.platform === "linux") return fsSync.readlinkSync(`/proc/self/fd/${fd}`);
+		if (process.platform !== "darwin") return null;
+		if (darwinProcPidFdInfo === undefined) {
+			try {
+				const lib = dlopen("libSystem.B.dylib", {
+					proc_pidfdinfo: {
+						args: [FFIType.i32, FFIType.i32, FFIType.i32, FFIType.ptr, FFIType.i32],
+						returns: FFIType.i32,
+					},
+				});
+				darwinProcPidFdInfo = (pid, descriptor, flavor, buffer, size) =>
+					lib.symbols.proc_pidfdinfo(pid, descriptor, flavor, buffer as never, size);
+			} catch {
+				darwinProcPidFdInfo = null;
+			}
+		}
+		if (!darwinProcPidFdInfo) return null;
+		const buffer = new Uint8Array(DARWIN_VNODE_FDINFO_SIZE);
+		const written = darwinProcPidFdInfo(
+			process.pid,
+			fd,
+			DARWIN_PROC_PIDFDVNODEPATHINFO,
+			ptr(buffer) as never,
+			buffer.length,
+		);
+		if (written !== DARWIN_VNODE_FDINFO_SIZE) return null;
+		const pathBytes = buffer.subarray(DARWIN_VNODE_FDINFO_PATH_OFFSET);
+		const end = pathBytes.indexOf(0);
+		return end <= 0 ? null : new TextDecoder().decode(pathBytes.subarray(0, end));
+	} catch {
+		return null;
+	}
+};
+let fdPathResolver: FdPathResolver = kernelFdPath;
+
+/** Test hook: replace the descriptor-path lookup (null restores the real one). */
+export function setFdPathResolverForTests(resolver: FdPathResolver | null): void {
+	fdPathResolver = resolver ?? kernelFdPath;
+}
+
+/**
+ * Open a transcript so that nothing outside the sessions tree can be read through it:
+ * 1. open with O_NOFOLLOW (a symlink as the file itself fails with ELOOP) and O_NONBLOCK (a FIFO cannot hold
+ *    the open until a writer shows up; reads of a regular file are unaffected);
+ * 2. the descriptor must be a regular file;
+ * 3. the path the kernel reports for the descriptor itself must lie under the canonical sessions root. That
+ *    path comes from the opened vnode, so an ancestor swapped around the open cannot make a check pass for a
+ *    file that was not the one opened;
+ * 4. callers read only through the descriptor, which `withTranscript` closes.
+ * Without O_NOFOLLOW, or without a way to ask the kernel for the descriptor's path, the open fails closed.
+ */
+export async function withTranscript<T>(displayPath: string, fn: (handle: TranscriptHandle) => Promise<T>): Promise<T> {
+	const noFollow = fsSync.constants.O_NOFOLLOW;
+	if (typeof noFollow !== "number") {
+		throw new TracePathError(OUTSIDE_ROOT_MESSAGE, "O_NOFOLLOW is not supported on this platform; refusing to open");
+	}
+	const io = ioPath(displayPath);
+	let fh: Awaited<ReturnType<typeof fs.open>>;
+	try {
+		fh = await fs.open(io, fsSync.constants.O_RDONLY | noFollow | fsSync.constants.O_NONBLOCK);
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ELOOP") {
+			throw new TracePathError(OUTSIDE_ROOT_MESSAGE, `Refusing ${displayPath}: the transcript is a symlink (ELOOP)`);
+		}
+		throw err;
+	}
+	try {
+		const st = await fh.stat();
+		if (!st.isFile()) throw new TracePathError(OUTSIDE_ROOT_MESSAGE, `Refusing ${displayPath}: not a regular file`);
+		const actual = fdPathResolver(fh.fd);
+		if (actual === null) {
+			throw new TracePathError(
+				OUTSIDE_ROOT_MESSAGE,
+				`Refusing ${displayPath}: cannot determine where the opened file lives`,
+			);
+		}
+		if (!containedIn(actual, canonicalRoot(getSessionsDir()))) {
+			throw new TracePathError(
+				OUTSIDE_ROOT_MESSAGE,
+				`Refusing ${displayPath}: it opened ${actual}, outside the sessions directory`,
+			);
+		}
+		return await fn({
+			size: st.size,
+			mtimeMs: st.mtimeMs,
+			ino: st.ino,
+			readAll: async () => {
+				const buf = await fh.readFile();
+				return new Uint8Array(buf.buffer as ArrayBuffer, buf.byteOffset, buf.length);
+			},
+			readRange: async (start, end) => {
+				const buffer = new Uint8Array(Math.max(0, end - start));
+				let got = 0;
+				while (got < buffer.length) {
+					const { bytesRead } = await fh.read(buffer, got, buffer.length - got, start + got);
+					if (bytesRead === 0) break;
+					got += bytesRead;
+				}
+				return buffer.subarray(0, got);
+			},
+		});
+	} finally {
+		await fh.close();
+	}
+}
+
+interface EntriesCacheItem {
+	/** Size of the transcript bytes the entries were parsed from: the cache is capped by their total. */
+	sourceBytes: number;
+	ino: number;
+	offset: number;
+	checkpoint: string;
+	entries: SessionEntry[];
+}
+const ENTRIES_CACHE_MAX_COUNT = 64;
+let entriesCacheMaxBytes = 64 * 1024 * 1024;
+let entriesCacheBytes = 0;
+/** Test hooks for the entries cache budget. */
+export const entriesCacheForTests = {
+	setMaxBytes(n: number): void {
+		entriesCacheMaxBytes = n;
+	},
+	bytes: (): number => entriesCacheBytes,
+	keys: (): string[] => [...entriesCache.keys()],
+	clear(): void {
+		entriesCache.clear();
+		entriesCacheBytes = 0;
+	},
+};
+const entriesCache = new Map<string, EntriesCacheItem>();
+
+/** Test hook: how many bytes the last transcript read had to parse. */
+export const entriesParseStats = { lastParsedBytes: 0 };
+
+/** Hash of the whole cached prefix: hashing is far cheaper than parsing, and a rewritten prefix must never be reused. */
+function checkpointOf(bytes: Uint8Array, end: number): string {
+	return Bun.hash(bytes.subarray(0, end)).toString(36);
+}
+
+/**
+ * Entries of a transcript. A growing plain `.jsonl` keeps its parsed prefix and
+ * parses only the lines appended since the last read; anything that does not
+ * extend the cached prefix byte for byte is parsed from scratch.
+ */
+async function readTranscriptEntries(file: string): Promise<SessionEntry[]> {
+	const { bytes, ino } = await withTranscript(file, async handle => {
+		const raw = await handle.readAll();
+		return { bytes: file.endsWith(".gz") ? Bun.gunzipSync(raw) : raw, ino: handle.ino };
+	});
+	if (file.endsWith(".gz")) {
+		entriesParseStats.lastParsedBytes = bytes.length;
+		return parseAllSessionEntries(bytes);
+	}
+	const cached = entriesCache.get(file);
+	let base: SessionEntry[] = [];
+	let offset = 0;
+	if (
+		cached &&
+		cached.ino === ino &&
+		cached.offset <= bytes.length &&
+		checkpointOf(bytes, cached.offset) === cached.checkpoint
+	) {
+		base = cached.entries;
+		offset = cached.offset;
+	}
+	const lastNl = bytes.lastIndexOf(10);
+	const complete = lastNl + 1 > offset ? lastNl + 1 : offset;
+	const added = complete > offset ? parseAllSessionEntries(bytes.subarray(offset, complete)) : [];
+	const entries = added.length ? base.concat(added) : base;
+	const previous = entriesCache.get(file);
+	if (previous) entriesCacheBytes -= previous.sourceBytes;
+	entriesCache.delete(file);
+	// Charged by the bytes actually read, not the parsed prefix. A transcript bigger than the whole budget is
+	// never cached: it is parsed in full each time.
+	if (bytes.length <= entriesCacheMaxBytes) {
+		entriesCache.set(file, {
+			sourceBytes: bytes.length,
+			ino,
+			offset: complete,
+			checkpoint: checkpointOf(bytes, complete),
+			entries,
+		});
+		entriesCacheBytes += bytes.length;
+	}
+	while (
+		(entriesCacheBytes > entriesCacheMaxBytes || entriesCache.size > ENTRIES_CACHE_MAX_COUNT) &&
+		entriesCache.size > 0
+	) {
+		const oldest = entriesCache.keys().next().value!;
+		entriesCacheBytes -= entriesCache.get(oldest)!.sourceBytes;
+		entriesCache.delete(oldest);
+	}
+	// An unterminated last line is read for this answer only, never cached.
+	const tail = complete < bytes.length ? parseAllSessionEntries(bytes.subarray(complete)) : [];
+	entriesParseStats.lastParsedBytes = bytes.length - offset;
+	return tail.length ? entries.concat(tail) : entries;
 }
 
 /** Read a transcript, transparently gunzipping gc-compressed sessions. */
 async function readTranscript(resolved: string): Promise<Uint8Array> {
-	const bytes = await Bun.file(resolved).bytes();
-	return resolved.endsWith(".gz") ? Bun.gunzipSync(bytes) : bytes;
+	return withTranscript(resolved, async handle => {
+		const bytes = await handle.readAll();
+		return resolved.endsWith(".gz") ? Bun.gunzipSync(bytes) : bytes;
+	});
 }
 
 // ---------------------------------------------------------------------------
@@ -716,15 +1022,15 @@ async function buildTrackTree(
 	if (visited.has(file)) return null;
 	visited.add(file);
 
-	let bytes: Uint8Array;
+	let entries: SessionEntry[];
 	try {
-		bytes = await readTranscript(file);
+		entries = await readTranscriptEntries(file);
 	} catch (err) {
 		if (isEnoent(err)) return null;
 		throw err;
 	}
 
-	const scan = scanTranscript(parseAllSessionEntries(bytes), trackId, parentTrackId, file);
+	const scan = scanTranscript(entries, trackId, parentTrackId, file);
 	out.push(scan.track);
 	scans.push(scan);
 
@@ -733,7 +1039,7 @@ async function buildTrackTree(
 		const artifactsDir = transcriptStem(file);
 		let names: string[] = [];
 		try {
-			names = await fs.readdir(artifactsDir);
+			names = await fs.readdir(ioPath(artifactsDir));
 		} catch (err) {
 			if (!isEnoent(err)) throw err;
 		}
@@ -741,8 +1047,17 @@ async function buildTrackTree(
 		for (const name of names) {
 			// `.jsonl.*.bak` backups fail both suffix checks and are skipped.
 			if (!name.endsWith(".jsonl") && !name.endsWith(".jsonl.gz")) continue;
-			const childFile = path.join(artifactsDir, name);
-			const stem = path.basename(transcriptStem(childFile));
+			if (isRunArtifactName(name)) continue;
+			const lexicalChild = path.join(artifactsDir, name);
+			const stem = path.basename(transcriptStem(lexicalChild));
+			// Subagent files get the same containment check as the root: a link out of the sessions root is skipped.
+			let childFile: string;
+			try {
+				childFile = resolveSessionPath(lexicalChild);
+			} catch (err) {
+				if (err instanceof TracePathError) continue;
+				throw err;
+			}
 			const childTrackId = trackId === "main" ? stem : `${trackId}/${stem}`;
 			const childScan = await buildTrackTree(childFile, childTrackId, trackId, depth + 1, visited, out, scans);
 			if (!childScan) continue;
@@ -825,6 +1140,8 @@ function linkChildTracks(scan: TrackScan, childrenById: ReadonlyMap<string, Trac
 // pathological artifacts tree cannot blow the key.
 interface TraceMemoEntry {
 	mtimeMs: number;
+	/** Part of the identity: an append can keep the mtime (coarse clocks), and the ETag key includes the size. */
+	rootSize: number;
 	childFingerprint: string;
 	trace: SessionTrace;
 }
@@ -848,18 +1165,20 @@ async function childTranscriptsFingerprint(rootFile: string, depth = 0): Promise
 	if (depth > MAX_TRACK_DEPTH) return "";
 	let names: string[] = [];
 	try {
-		names = await fs.readdir(transcriptStem(rootFile));
+		names = await fs.readdir(ioPath(transcriptStem(rootFile)));
 	} catch {
 		return "";
 	}
 	names.sort();
 	const dir = transcriptStem(rootFile);
-	const transcriptNames = names.filter(name => name.endsWith(".jsonl") || name.endsWith(".jsonl.gz"));
+	const transcriptNames = names.filter(
+		name => (name.endsWith(".jsonl") || name.endsWith(".jsonl.gz")) && !isRunArtifactName(name),
+	);
 	const childParts = await Promise.all(
 		transcriptNames.map(async name => {
 			const childFile = path.join(dir, name);
 			try {
-				const stat = await fs.stat(childFile);
+				const stat = await fs.stat(ioPath(childFile));
 				// Recurse like the builder (nested subagents), without parsing.
 				const nested = await childTranscriptsFingerprint(childFile, depth + 1);
 				return nested ? `${name}@${stat.mtimeMs},${name}/{${nested}}` : `${name}@${stat.mtimeMs}`;
@@ -897,7 +1216,7 @@ export function traceEtagForFingerprint(fingerprint: TraceFingerprint): string {
 
 /** Stat the root and walk its child transcripts (readdir+stat, no parse). */
 async function readTraceFingerprint(resolved: string): Promise<TraceFingerprint> {
-	const stat = await fs.stat(resolved);
+	const stat = await fs.stat(ioPath(resolved));
 	const childFingerprint = await childTranscriptsFingerprint(resolved);
 	return { rootMtimeMs: stat.mtimeMs, rootSize: stat.size, childFingerprint };
 }
@@ -939,7 +1258,7 @@ export async function buildSessionTrace(fileParam: string, fingerprint?: TraceFi
 		rootSize,
 		childFingerprint: preChildFingerprint,
 	} = fingerprint ?? (await readTraceFingerprint(resolved));
-	if (memo && memo.mtimeMs === rootMtimeMs) {
+	if (memo && memo.mtimeMs === rootMtimeMs && memo.rootSize === rootSize) {
 		// Equality, not <=: a LOWER mark (delete/older-mtime replace) is
 		// also stale — only an identical child set may reuse the trace.
 		if (preChildFingerprint === memo.childFingerprint) {
@@ -949,7 +1268,7 @@ export async function buildSessionTrace(fileParam: string, fingerprint?: TraceFi
 		}
 	}
 
-	const buildKey = `${resolved}\n${rootMtimeMs}\n${preChildFingerprint}`;
+	const buildKey = `${resolved}\n${rootMtimeMs}\n${rootSize}\n${preChildFingerprint}`;
 	const pending = traceBuilds.get(buildKey);
 	if (pending) return pending;
 	const build = (async () => {
@@ -964,7 +1283,8 @@ export async function buildSessionTrace(fileParam: string, fingerprint?: TraceFi
 		// neither the trace nor the key.
 		const childFingerprint = await childTranscriptsFingerprint(resolved);
 		// Root rewritten mid-build: same no-cache rule as the child race below.
-		const rootChanged = (await fs.stat(resolved).catch(() => null))?.mtimeMs !== rootMtimeMs;
+		const rootAfter = await fs.stat(ioPath(resolved)).catch(() => null);
+		const rootChanged = rootAfter?.mtimeMs !== rootMtimeMs || rootAfter?.size !== rootSize;
 		const raced = childFingerprint !== preChildFingerprint;
 		// Raced builds keep the PRE-build fingerprint as their ETag: the parsed
 		// bytes predate the racy write, so claiming the post-write state would
@@ -984,7 +1304,7 @@ export async function buildSessionTrace(fileParam: string, fingerprint?: TraceFi
 		if (!raced && !rootChanged) {
 			const spans = tracks.reduce((sum, track) => sum + track.spans.length, 0);
 			traceMemo.delete(resolved);
-			traceMemo.set(resolved, { mtimeMs: rootMtimeMs, childFingerprint, trace, spans });
+			traceMemo.set(resolved, { mtimeMs: rootMtimeMs, rootSize, childFingerprint, trace, spans });
 			let totalSpans = [...traceMemo.values()].reduce((sum, entry) => sum + entry.spans, 0);
 			while (traceMemo.size > 1 && (traceMemo.size > TRACE_MEMO_MAX || totalSpans > TRACE_MEMO_MAX_SPANS)) {
 				const oldest = traceMemo.keys().next().value!;
@@ -1185,34 +1505,43 @@ export interface SessionMetadata {
 	parentSession: string | null;
 	continuationOf: string | null;
 	missing: boolean;
+	/** From the session header; absent (older transcripts) means interactive. */
+	runKind: Exclude<RunKind, "subagent">;
 }
 
+export const METADATA_CACHE_MAX = 4096;
+export const metadataCacheSizeForTests = (): number => metadataCache.size;
 const metadataCache = new Map<string, SessionMetadata & { mtimeMs: number }>();
 
 /** Read enough decompressed transcript bytes to cover the title slot and session header. */
 async function readSessionMetadataHead(file: string, limit = TITLE_SCAN_BYTES): Promise<string> {
-	if (!file.endsWith(".gz")) return Bun.file(file).slice(0, limit).text();
-
-	const reader = Bun.file(file).stream().pipeThrough(new DecompressionStream("gzip")).getReader();
-	const decoder = new TextDecoder();
-	let remaining = limit;
-	let head = "";
-	try {
-		while (remaining > 0) {
-			const { done, value } = await reader.read();
-			if (done) {
-				head += decoder.decode();
-				break;
+	return withTranscript(file, async handle => {
+		if (!file.endsWith(".gz"))
+			return new TextDecoder().decode(await handle.readRange(0, Math.min(limit, handle.size)));
+		const reader = new Blob([await handle.readAll()])
+			.stream()
+			.pipeThrough(new DecompressionStream("gzip"))
+			.getReader();
+		const decoder = new TextDecoder();
+		let remaining = limit;
+		let head = "";
+		try {
+			while (remaining > 0) {
+				const { done, value } = await reader.read();
+				if (done) {
+					head += decoder.decode();
+					break;
+				}
+				const chunk = value.subarray(0, remaining);
+				remaining -= chunk.byteLength;
+				head += decoder.decode(chunk, { stream: remaining > 0 && chunk.byteLength === value.byteLength });
+				if (chunk.byteLength < value.byteLength) break;
 			}
-			const chunk = value.subarray(0, remaining);
-			remaining -= chunk.byteLength;
-			head += decoder.decode(chunk, { stream: remaining > 0 && chunk.byteLength === value.byteLength });
-			if (chunk.byteLength < value.byteLength) break;
+		} finally {
+			await reader.cancel();
 		}
-	} finally {
-		await reader.cancel();
-	}
-	return head;
+		return head;
+	});
 }
 
 interface SubagentMetadata {
@@ -1227,7 +1556,7 @@ const subagentMetadata = new Map<string, SubagentMetadata>();
 /** Compact child rollups for the old-sessions expansion. */
 export async function listSessionSubagents(fileParam: string, parentLive = false) {
 	const root = resolveSessionPath(fileParam);
-	await fs.stat(root);
+	await fs.stat(ioPath(root));
 	const database = await initDb();
 	const prefix = `${transcriptStem(root)}${path.sep}`;
 	const rows = getSessionRollups()
@@ -1237,7 +1566,7 @@ export async function listSessionSubagents(fileParam: string, parentLive = false
 	const now = Date.now();
 	return Promise.all(
 		rows.map(async row => {
-			const stat = await fs.stat(row.sessionFile).catch(() => null);
+			const stat = await fs.stat(ioPath(row.sessionFile)).catch(() => null);
 			const mtimeMs = stat?.mtimeMs ?? 0;
 			let metadata = subagentMetadata.get(row.sessionFile);
 			if (!metadata || metadata.endedAt !== row.endedAt || metadata.mtimeMs !== mtimeMs) {
@@ -1322,10 +1651,11 @@ export async function readSessionMetadata(file: string, knownMtime?: number): Pr
 		parentSession: null,
 		continuationOf: null,
 		missing: false,
+		runKind: "interactive",
 	};
 	if (mtimeMs === undefined) {
 		try {
-			mtimeMs = (await fs.stat(file)).mtimeMs;
+			mtimeMs = (await fs.stat(ioPath(file))).mtimeMs;
 		} catch {
 			return { ...metadata, missing: true };
 		}
@@ -1371,6 +1701,7 @@ export async function readSessionMetadata(file: string, knownMtime?: number): Pr
 				metadata.sessionId = sessionUuid(parsed.id) ?? metadata.sessionId;
 				metadata.parentSession = sessionUuid(parsed.parentSession);
 				metadata.continuationOf = sessionUuid(parsed.continuationOf);
+				if (parsed.runKind === "print" || parsed.runKind === "rpc") metadata.runKind = parsed.runKind;
 			} else if (!metadata.firstMessage && parsed.type === "message" && parsed.message?.role === "user") {
 				const content = parsed.message.content;
 				const text =
@@ -1388,7 +1719,9 @@ export async function readSessionMetadata(file: string, knownMtime?: number): Pr
 	} catch (err) {
 		if (isEnoent(err)) metadata.missing = true;
 	}
+	metadataCache.delete(file);
 	metadataCache.set(file, { ...metadata, mtimeMs });
+	while (metadataCache.size > METADATA_CACHE_MAX) metadataCache.delete(metadataCache.keys().next().value!);
 	return metadata;
 }
 
@@ -1427,7 +1760,7 @@ async function scanDiskRoots(): Promise<Array<{ file: string; mtimeMs: number; s
 	}
 	let projects: string[] = [];
 	try {
-		projects = await fs.readdir(sessionsDir);
+		projects = await fs.readdir(ioPath(sessionsDir));
 	} catch (err) {
 		if (isEnoent(err)) return [];
 		throw err;
@@ -1437,7 +1770,7 @@ async function scanDiskRoots(): Promise<Array<{ file: string; mtimeMs: number; s
 		projects.map(async project => {
 			let names: string[] = [];
 			try {
-				names = await fs.readdir(path.join(sessionsDir, project));
+				names = await fs.readdir(ioPath(path.join(sessionsDir, project)));
 			} catch {
 				return; // Not a directory or unreadable — skip.
 			}
@@ -1446,7 +1779,7 @@ async function scanDiskRoots(): Promise<Array<{ file: string; mtimeMs: number; s
 					if (!name.endsWith(".jsonl") && !name.endsWith(".jsonl.gz")) return;
 					const file = path.join(sessionsDir, project, name);
 					try {
-						const stat = await fs.stat(file);
+						const stat = await fs.stat(ioPath(file));
 						roots.push({ file, mtimeMs: stat.mtimeMs, startedAt: basenameTimestamp(name) ?? stat.mtimeMs });
 					} catch {
 						// Raced with gc — skip.
@@ -1468,10 +1801,35 @@ let rollupMemo: { sessionsDir: string; version: number; rows: Map<string, Summar
 export async function listSessionSummaries(
 	limit = 200,
 	q?: string,
-	options: { before?: number; beforeFile?: string; after?: number; folder?: string; version?: number } = {},
+	options: SessionListOptions = {},
 ): Promise<SessionSummary[]> {
 	// The Traces page may be the first thing a dashboard serves.
 	await initDb();
+	if (options.kind === "subagent") return listSubagentRuns(limit, q, options);
+	if (options.kind) return listRootRuns(limit, q, options);
+	// All runs: roots (parent-inclusive totals) plus each subagent as its own row, flagged `countedInParent` so a
+	// consumer summing the list skips it. The best `limit` of the union lie within the best `limit` of each part.
+	const [roots, children] = await Promise.all([listRootRuns(limit, q, options), listSubagentRuns(limit, q, options)]);
+	return [...roots, ...children]
+		.sort((a, b) => b.endedAt - a.endedAt || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0))
+		.slice(0, limit);
+}
+
+interface SessionListOptions {
+	before?: number;
+	beforeFile?: string;
+	after?: number;
+	folder?: string;
+	version?: number;
+	/** Only runs of this kind. `subagent` lists each child transcript as its own row under its parent. */
+	kind?: RunKind;
+}
+
+async function listRootRuns(
+	limit: number,
+	q: string | undefined,
+	options: SessionListOptions,
+): Promise<SessionSummary[]> {
 	const sessionsDir = getSessionsDir();
 	const cached =
 		options.version !== undefined && rollupMemo?.version === options.version && rollupMemo.sessionsDir === sessionsDir
@@ -1500,6 +1858,8 @@ export async function listSessionSummaries(
 					firstMessage: null,
 					parentSession: null,
 					continuationOf: null,
+					runKind: "interactive",
+					countedInParent: false,
 					missing: true,
 					startedAt: row.startedAt,
 					endedAt: row.endedAt,
@@ -1559,6 +1919,8 @@ export async function listSessionSummaries(
 			firstMessage: null,
 			parentSession: null,
 			continuationOf: null,
+			runKind: "interactive",
+			countedInParent: false,
 			missing: false,
 			startedAt: root.startedAt,
 			endedAt: root.mtimeMs,
@@ -1584,7 +1946,7 @@ export async function listSessionSummaries(
 		);
 	}
 	if (options.after !== undefined) folds = folds.filter(row => row.endedAt >= options.after!);
-	const needsAllMetadata = Boolean(q?.trim() || options.folder);
+	const needsAllMetadata = Boolean(q?.trim() || options.folder || options.kind);
 	if (!needsAllMetadata) folds = folds.slice(0, limit);
 	await Promise.all(
 		folds.map(async fold => {
@@ -1596,6 +1958,7 @@ export async function listSessionSummaries(
 	);
 	let rows: SessionSummary[] = folds.map(({ modelSet: _modelSet, ...summary }) => summary);
 	if (options.folder) rows = rows.filter(row => row.folder.startsWith(options.folder!));
+	if (options.kind) rows = rows.filter(row => row.runKind === options.kind);
 	if (q?.trim()) {
 		const needle = q.trim().toLowerCase();
 		rows = rows.filter(row =>
@@ -1605,4 +1968,85 @@ export async function listSessionSummaries(
 		);
 	}
 	return rows.slice(0, limit);
+}
+
+/**
+ * Subagent runs as their own rows: one per child transcript, with `parentSession` set to the root session's id.
+ * Their cost is also inside the root row (see the fold above), so a subagent row is a breakdown, not an addition.
+ */
+async function listSubagentRuns(
+	limit: number,
+	q: string | undefined,
+	options: { before?: number; beforeFile?: string; after?: number; folder?: string },
+): Promise<SessionSummary[]> {
+	const sessionsDir = getSessionsDir();
+	const children: Array<{ row: ReturnType<typeof getSessionRollups>[number]; rootFile: string }> = [];
+	for (const row of getSessionRollups()) {
+		const rel = path.relative(sessionsDir, row.sessionFile);
+		if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+		const segments = rel.split(path.sep);
+		if (segments.length <= 2) continue;
+		children.push({ row, rootFile: path.join(sessionsDir, segments[0], `${segments[1]}.jsonl`) });
+	}
+	let rows = children.sort(
+		(a, b) => b.row.endedAt - a.row.endedAt || (a.row.sessionFile < b.row.sessionFile ? -1 : 1),
+	);
+	if (options.before !== undefined) {
+		rows = rows.filter(
+			({ row }) =>
+				row.endedAt < options.before! ||
+				(row.endedAt === options.before &&
+					options.beforeFile !== undefined &&
+					row.sessionFile > options.beforeFile),
+		);
+	}
+	if (options.after !== undefined) rows = rows.filter(({ row }) => row.endedAt >= options.after!);
+	const needsAllMetadata = Boolean(q?.trim() || options.folder);
+	if (!needsAllMetadata) rows = rows.slice(0, limit);
+	const rootIds = new Map<string, Promise<string | null>>();
+	const rootId = (file: string) => {
+		let id = rootIds.get(file);
+		if (!id) {
+			id = readSessionMetadata(file).then(meta => meta.sessionId);
+			rootIds.set(file, id);
+		}
+		return id;
+	};
+	let summaries = await Promise.all(
+		rows.map(async ({ row, rootFile }): Promise<SessionSummary> => {
+			const [metadata, parent] = await Promise.all([readSessionMetadata(row.sessionFile), rootId(rootFile)]);
+			return {
+				file: row.sessionFile,
+				folder: metadata.cwd ?? extractFolderFromPath(rootFile),
+				title: metadata.title,
+				sessionId: metadata.sessionId,
+				cwd: metadata.cwd,
+				firstMessage: metadata.firstMessage,
+				parentSession: parent,
+				continuationOf: metadata.continuationOf,
+				missing: metadata.missing,
+				runKind: "subagent",
+				countedInParent: true,
+				startedAt: row.startedAt,
+				endedAt: row.endedAt,
+				requests: row.requests,
+				toolCalls: row.toolCalls,
+				subagents: 0,
+				totalTokens: row.totalTokens ?? 0,
+				costTotal: row.costTotal ?? 0,
+				unpricedRequests: row.unpricedRequests ?? 0,
+				models: row.models ? row.models.split(",").filter(Boolean).sort() : [],
+			};
+		}),
+	);
+	if (options.folder) summaries = summaries.filter(row => row.folder.startsWith(options.folder!));
+	if (q?.trim()) {
+		const needle = q.trim().toLowerCase();
+		summaries = summaries.filter(row =>
+			[row.title, row.firstMessage, row.folder, path.basename(row.file)].some(value =>
+				value?.toLowerCase().includes(needle),
+			),
+		);
+	}
+	return summaries.slice(0, limit);
 }

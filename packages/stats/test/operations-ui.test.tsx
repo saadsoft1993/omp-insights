@@ -805,7 +805,7 @@ function alertsHandler(
 			return Response.json({
 				enabled: true,
 				server: "https://ntfy.sh",
-				topic: `omp-${m}-secret-topic`,
+				topicSet: true,
 				sent: m === "server" ? 4 : 1,
 				last_sent_at: null,
 				last_error: null,
@@ -826,13 +826,14 @@ function alertsHandler(
 }
 
 describe("Alerts page", () => {
-	it("lists one channel per machine with a masked topic and sends the test from each row's machine", async () => {
+	it("lists one channel per machine without the topic and sends the test from each row's machine", async () => {
 		const calls = fleet(ALL_MACHINES, alertsHandler());
 		const h = mount();
 		await h.render(<AlertsRoute active />);
 		await settle();
-		expect(text(h.container)).toContain("ntfy · omp-mini…");
-		expect(text(h.container)).not.toContain("secret-topic");
+		expect(text(h.container)).toContain("ntfy · topic set");
+		expect(text(h.container)).not.toContain("authenticator app");
+		expect(h.container.querySelector('button[aria-label*="topic"]')).toBeNull();
 		for (const [id, name] of [
 			["mini", "Ada Mac mini"],
 			["server", "Ada Server"],
@@ -867,28 +868,13 @@ describe("Alerts page", () => {
 		expect(row("Mac mini").querySelector('.ops-pc-sub[title="no answer in time"]')).not.toBeNull();
 	});
 
-	it("never shows the full topic when the browser blocks the clipboard", async () => {
-		fleet("mini", alertsHandler());
-		const h = mount();
-		Object.defineProperty(globalThis.navigator, "clipboard", {
-			configurable: true,
-			value: { writeText: () => Promise.reject(new Error("denied")) },
-		});
-		await h.render(<AlertsRoute active />);
-		await settle();
-		await click(h.container.querySelector('button[aria-label="Copy Ada Mac mini\'s topic"]'));
-		await settle();
-		expect(text(h.container)).toContain("Couldn't copy: the browser blocked the clipboard.");
-		expect(text(h.container)).not.toContain("secret-topic");
-	});
-
 	it("counts rule history from machines whose alerts are now off", async () => {
 		fleet(ALL_MACHINES, (url, init) => {
 			if (url === "/m/mini/api/hub/alerts")
 				return Response.json({
 					enabled: false,
 					server: "https://ntfy.sh",
-					topic: null,
+					topicSet: false,
 					sent: 0,
 					last_sent_at: null,
 					last_error: null,

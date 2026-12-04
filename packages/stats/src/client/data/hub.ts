@@ -4,9 +4,120 @@
  */
 import { ApiError } from "../api";
 import { type FleetMachine, getFleet, machinePrefix, parseMachines } from "../app/machine";
+import type { MachineState } from "../app/machine-state";
 import type { HubReportInfo } from "../routes/controlCenter";
+import type { FleetManifestOk, TailnetDevice } from "../routes/machines/fleetCommand";
 import { noteUnauthorized } from "./pairing";
 import { fetchRetrying } from "./restart-retry";
+
+/** A merge request a crew lane opened. */
+export interface HubCrewMr {
+	iid: number;
+	url: string;
+}
+
+/** The last status line a crew member reported (`updatedAt`: ISO text or epoch ms). */
+export interface HubCrewStatus {
+	state: string;
+	note: string;
+	updatedAt: string | number | null;
+}
+
+/** One non-supervisor member of a crew run, as the hub summarises it on every crew row. */
+export interface HubCrewLane {
+	name: string;
+	title: string;
+	duty: string;
+	kind: string;
+	state: string;
+	sessionId: string | null;
+	repo: string | null;
+	branch: string | null;
+	mr: HubCrewMr | null;
+	status: HubCrewStatus | null;
+	/** landed or stopped: no longer part of the live crew. */
+	finished: boolean;
+}
+
+/** A question the supervisor holds for the owner (`crew.summary.decisions`); `createdAt` is epoch seconds. */
+export interface HubCrewDecision {
+	key: string;
+	question: string;
+	createdAt: number;
+	origin: string;
+}
+
+/** A problem with the run itself: the watcher or the supervisor is not working. */
+export interface HubCrewAlert {
+	kind: "watcher-silent" | "watcher-failing" | "supervisor-down";
+	text: string;
+}
+
+/** A member that has been stuck for over half an hour; `since` is epoch seconds. */
+export interface HubCrewTrouble {
+	name: string;
+	title: string;
+	kind: string;
+	note: string;
+	since: number;
+}
+
+/** What a crew member (or the supervisor) last said it was doing; `updatedAt` is epoch seconds (null: unknown). */
+export interface HubCrewLastWork {
+	text: string;
+	source: "handoff" | "status";
+	updatedAt: number | null;
+}
+
+/** One active run that needs the owner (`GET /api/hub/crew-attention`), with the machine it runs on. */
+export interface HubCrewAttentionRun {
+	machine?: string;
+	run: string;
+	project: string;
+	supervisorSessionId: string | null;
+	supervisorLive: boolean;
+	decisions: HubCrewDecision[];
+	alerts: HubCrewAlert[];
+	trouble: HubCrewTrouble[];
+	lastWork: HubCrewLastWork | null;
+}
+
+/** A task waiting in the run's queue. */
+export interface HubCrewQueued {
+	id: string;
+	title: string;
+	duty: string;
+	blockedBy: string[];
+	notBefore: string | number | null;
+}
+
+/** What the hub knows of the crew run a session belongs to (the hub's `crew_state`). */
+export interface HubCrew {
+	run: string;
+	project: string;
+	role: "supervisor" | "member";
+	name: string;
+	title: string;
+	duty: string;
+	kind: string;
+	state: string;
+	repo: string | null;
+	branch: string | null;
+	mr: HubCrewMr | null;
+	status: HubCrewStatus | null;
+	summary: {
+		supervisorSessionId: string | null;
+		lanes: HubCrewLane[];
+		queued: HubCrewQueued[];
+		/** The next four are absent on a hub that predates them: the row then renders as before. */
+		decisions?: HubCrewDecision[];
+		alerts?: HubCrewAlert[];
+		trouble?: HubCrewTrouble[];
+		lastWork?: HubCrewLastWork | null;
+	};
+	/** What this member last said it was doing (every crew row; absent on an older hub). */
+	lastWork?: HubCrewLastWork | null;
+}
 
 /** A live omp session sharing through Collab (`omp collab list --json`), annotated by the hub. */
 export interface HubSession {
@@ -50,6 +161,10 @@ export interface HubSession {
 	costSoFar?: number | null;
 	/** Last recorded activity in the transcript (epoch ms); null when unknown. */
 	lastActivityAt?: number | null;
+	/** The crew run this session belongs to; absent for an ordinary session or a hub without crew support. */
+	crew?: HubCrew;
+	/** Made by this page, never sent by the hub: a run that needs you while no supervisor session is listed. */
+	attentionOnly?: boolean;
 }
 
 /** Fleet mode: how one machine answered the aggregated session list. */
@@ -62,6 +177,10 @@ export interface HubSessionsMachine {
 	stale?: boolean;
 	/** When the rows of an unreachable or stale machine were last good (epoch ms). */
 	staleSince?: number | null;
+	/** The hub's health word for the machine; absent from an older hub (derive it with `machineStateOf`). */
+	state?: MachineState;
+	/** When the machine last answered well (ms); absent from an older hub. */
+	at?: number | null;
 }
 
 export type TerminalWaitingKind = "confirm" | "select" | "input" | "oauth";
@@ -121,6 +240,17 @@ export type HubPlanReview =
 			truncated: boolean;
 	  };
 
+/**
+ * A person's approval goes to the session as plan notes naming them, so its answer is the notes' (HTTP 202 while the
+ * note is `pending`): the plan is approved; `notes` says how the sender note is doing.
+ */
+export interface PlanApproved {
+	approved: true;
+	requestId?: string;
+	notes: "pending" | "sent" | "failed" | "uncertain";
+	reason?: string;
+}
+
 export interface PlanAnswerRequest {
 	reviewId: string;
 	choice: PlanChoice;
@@ -135,7 +265,10 @@ export type HubCapability =
 	| "planNotes"
 	| "sessionGoal"
 	| "sessionInstructions"
-	| "liveCost";
+	| "liveCost"
+	| "sessionBrief"
+	/** The hub streams its lists (`GET /api/hub/stream`). */
+	| "hubStream";
 
 export interface HubVersion {
 	hub: { commit: string | null; dirty: boolean | null; startedAt: number };
@@ -162,6 +295,8 @@ export interface HubSessions {
 	/** Fleet mode only. */
 	machines?: HubSessionsMachine[];
 	now: number;
+	/** A person with nothing shared with them: the hub's words for the empty list ("Nothing is shared with you right now."). */
+	empty?: string;
 }
 
 export interface HubProject {
@@ -210,7 +345,8 @@ export interface HubRelayViewer {
 export interface HubAlerts {
 	enabled: boolean;
 	server: string;
-	topic: string | null;
+	/** Whether a topic is stored; the topic itself never comes back. */
+	topicSet: boolean;
 	sent: number;
 	last_sent_at: number | null;
 	last_error: string | null;
@@ -234,14 +370,69 @@ export interface HubActionResult {
 	pid?: number;
 }
 
+/** A person's instruct request the owner has to read first: the hub answers 202 and nothing reached the session. */
+export interface HeldReply {
+	outcome: "held";
+	message: string;
+}
+
 /** A hub refusal: the `ApiError` plus the hub's optional `reason` (a 409 `changed` on a question says which). */
 export class HubError extends ApiError {
 	reason: string | null;
+	/** Everything else the hub's refusal carried next to `error` (`tries_left`, `fields`, `version`, ...). */
+	details: Record<string, unknown> = {};
 
 	constructor(status: number, endpoint: string, message: string, code: string | null, reason: string | null) {
 		super(status, endpoint, message, code);
 		this.reason = reason;
 	}
+}
+
+/** What a 428 answer asks for: the plain summary, how long the code lasts, and the text to type when it asks for one. */
+export interface StepUpChallenge {
+	id: string;
+	summary: string;
+	expiresInS: number;
+	/** When the code stops working, in this browser's clock, fixed when the 428 arrived (a queued challenge keeps ticking). */
+	expiresAt: number;
+	/** Text the person must type back before the code is accepted; null when the change needs only the code. */
+	typed: string | null;
+	/** Where the code can come from: `app` (an authenticator app is set up) and/or `phone`. An older hub sends none: phone only. */
+	methods: string[];
+	/** The hub's own line on what to do ("Confirm this with your authenticator app."); null from a hub that sends none. */
+	lead: string | null;
+	/** The hub's own words on where the code comes from (`howToGetTheCode`); the dialog shows them as sent. Null from an older hub. */
+	howTo: string | null;
+}
+
+/** The hub wants a 6-digit code before it does this write: see `hubPostStepUp` in `./stepup`. */
+export class StepUpRequiredError extends HubError {
+	challenge: StepUpChallenge;
+
+	constructor(endpoint: string, challenge: StepUpChallenge) {
+		super(428, endpoint, "Enter the confirmation code.", null, "step_up_required");
+		this.challenge = challenge;
+	}
+}
+
+function stepUpChallenge(body: unknown): StepUpChallenge | null {
+	if (typeof body !== "object" || body === null || !("stepUp" in body)) return null;
+	const raw = body.stepUp as Record<string, unknown> | null;
+	if (typeof raw !== "object" || raw === null) return null;
+	if (typeof raw.id !== "string" || typeof raw.summary !== "string") return null;
+	const expiresInS = typeof raw.expiresInS === "number" && raw.expiresInS > 0 ? raw.expiresInS : 120;
+	const methods = Array.isArray(raw.methods) ? raw.methods.filter((m): m is string => typeof m === "string") : [];
+	const text = (value: unknown) => (typeof value === "string" && value.trim() !== "" ? value : null);
+	return {
+		id: raw.id,
+		summary: raw.summary,
+		lead: text((body as Record<string, unknown>).error),
+		howTo: text(raw.howToGetTheCode),
+		expiresInS,
+		expiresAt: Date.now() + expiresInS * 1000,
+		typed: typeof raw.typed === "string" && raw.typed !== "" ? raw.typed : null,
+		methods: methods.length > 0 ? methods : ["phone"],
+	};
 }
 
 /**
@@ -263,16 +454,20 @@ export async function hubFetch<T>(name: string, init?: RequestInit, machine?: st
 	if (res.status === 401) await noteUnauthorized(res);
 	const body = (await res.json().catch(() => null)) as unknown;
 	if (!res.ok) {
+		const challenge = res.status === 428 ? stepUpChallenge(body) : null;
+		if (challenge) throw new StepUpRequiredError(endpoint, challenge);
 		const error = typeof body === "object" && body !== null && "error" in body ? body.error : null;
 		const code = typeof body === "object" && body !== null && "code" in body ? body.code : null;
 		const reason = typeof body === "object" && body !== null && "reason" in body ? body.reason : null;
-		throw new HubError(
+		const refusal = new HubError(
 			res.status,
 			endpoint,
 			typeof error === "string" ? error : `HTTP error ${res.status}`,
 			typeof code === "string" ? code : null,
 			typeof reason === "string" ? reason : null,
 		);
+		if (typeof body === "object" && body !== null) refusal.details = body as Record<string, unknown>;
+		throw refusal;
 	}
 	return body as T;
 }
@@ -293,7 +488,7 @@ export function hubPost<T>(name: string, body: Record<string, unknown>, machine?
 	);
 }
 
-export type HubDeviceScope = "tailnet" | "local";
+export type HubDeviceScope = "tailnet" | "local" | "cf";
 
 export interface HubDevice {
 	id: string;
@@ -343,9 +538,29 @@ export function getHubSessions(signal?: AbortSignal): Promise<HubSessions> {
 	return hubFetch("sessions", { signal });
 }
 
+/** `GET /api/hub/crew-attention`: the runs that need the owner. A hub without it answers an error: the caller shows none. */
+export function getHubCrewAttention(signal?: AbortSignal): Promise<{ runs?: HubCrewAttentionRun[] }> {
+	return hubFetch("crew-attention", { signal });
+}
+
 /** The hub's version and capabilities; `machine` asks that machine's own hub (fleet mode). */
 export function getHubVersion(signal?: AbortSignal, machine?: string): Promise<HubVersion> {
 	return hubFetch("version", { signal }, machine);
+}
+
+/** `GET /api/hub/pause`: whether Pause all people is on, who set it and when, and what blocks lifting it. */
+export interface HubPauseState {
+	paused: boolean;
+	/** Where it was last turned on (`owner-dashboard`, `owner-cli`); null when an integrity check or a start paused it. */
+	by: string | null;
+	/** Seconds since the epoch; null with `by`. */
+	since: number | null;
+	/** The security-log problem that blocks lifting Pause, or null. */
+	broken: string | null;
+}
+
+export function getHubPause(signal?: AbortSignal): Promise<HubPauseState> {
+	return hubFetch("pause", { signal });
 }
 
 export function getHubProjects(machine: string, signal?: AbortSignal): Promise<{ projects: HubProject[] }> {
@@ -361,6 +576,24 @@ export function getProjectParents(
 
 export function createProject(machine: string, parent: string, name: string, git: boolean): Promise<{ path: string }> {
 	return hubPost("projects/create", { parent, name, git }, machine);
+}
+
+/** Read-only fleet manifest and tailnet information from this hub. */
+export interface HubFleet {
+	manifest:
+		| ({ state: "ok" } & FleetManifestOk)
+		| { state: "missing" | "unreadable"; reason?: string }
+		/** The hub is still reading the manifest after a cold start; it is neither missing nor broken. */
+		| { state: "pending" };
+	applied: { generation: number | null };
+	tailnet: {
+		state: "ok" | "unavailable" | "pending";
+		devices: TailnetDevice[];
+	};
+}
+
+export function getHubFleet(signal?: AbortSignal): Promise<HubFleet> {
+	return hubFetch("fleet", { signal });
 }
 
 /** The machines this hub fronts, with their health (fleet mode; a plain hub answers 404). */
@@ -425,7 +658,7 @@ export function answerPlanReview(
 	sessionId: string,
 	answer: PlanAnswerRequest,
 	machine?: string,
-): Promise<{ outcome: "accepted" }> {
+): Promise<{ outcome: "accepted" } | HeldReply | PlanApproved> {
 	return hubPost(`sessions/${encodeURIComponent(sessionId)}/plan-answer`, { ...answer }, machine);
 }
 
@@ -434,7 +667,11 @@ export function stopHubSession(sessionId: string, machine?: string): Promise<Hub
 	return sessionAction(sessionId, "stop", {}, machine);
 }
 
-export function renameHubSession(sessionId: string, name: string, machine?: string): Promise<HubActionResult> {
+export function renameHubSession(
+	sessionId: string,
+	name: string,
+	machine?: string,
+): Promise<HubActionResult | HeldReply> {
 	return sessionAction(sessionId, "rename", { name }, machine);
 }
 
@@ -533,7 +770,7 @@ export function sendSessionCommand(
 	sessionId: string,
 	command: SessionCommand,
 	machine?: string,
-): Promise<{ outcome: "ok" | "pending"; result?: unknown }> {
+): Promise<{ outcome: "ok" | "pending"; result?: unknown } | HeldReply> {
 	return hubPost(`sessions/${encodeURIComponent(sessionId)}/command`, { op: command.op, args: command.args }, machine);
 }
 
@@ -730,8 +967,10 @@ export function getHubReport<T>(id: string, signal?: AbortSignal): Promise<T> {
 	return hubFetch(`reports/${encodeURIComponent(id)}`, { signal });
 }
 
-export function getHubReportPart<T>(id: string, part: string, signal?: AbortSignal): Promise<T> {
-	return hubFetch(`reports/${encodeURIComponent(id)}/${encodeURIComponent(part)}`, { signal });
+/** `generation`: the report's `generation` field, so the part is the one that report was published with. */
+export function getHubReportPart<T>(id: string, part: string, signal?: AbortSignal, generation?: string): Promise<T> {
+	const query = generation ? `?gen=${encodeURIComponent(generation)}` : "";
+	return hubFetch(`reports/${encodeURIComponent(id)}/${encodeURIComponent(part)}${query}`, { signal });
 }
 
 export async function fetchHubReportPdf(

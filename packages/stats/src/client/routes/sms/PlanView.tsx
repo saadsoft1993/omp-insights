@@ -2,7 +2,6 @@ import { useState } from "react";
 import { Chart } from "../../charts";
 import { Card } from "../../ui";
 import { PlanDag, type Lane, type PlanNode } from "./PlanDag";
-import type { Issue } from "./smsModel";
 interface Phase {
 	id: string;
 	name: string;
@@ -21,8 +20,10 @@ export interface PlanData {
 		execution: { mode: string; rules: string[] };
 		integrator: { name: string; repos: string[]; model: string; note: string };
 	};
+	/** Tracked-task phases (by key prefix): issue counts over the full issue list, sub-tasks included. */
+	phase_items?: Record<string, { total: number; done: number }>;
 }
-export function PlanView({ data, issues }: { data: PlanData; issues: Issue[] }) {
+export function PlanView({ data }: { data: PlanData }) {
 	const [scope, setScope] = useState("");
 	if (!data?.nodes.length) return <p>No plan data yet.</p>;
 	const selected = data.scopes.includes(scope) ? scope : data.scopes[0];
@@ -67,11 +68,9 @@ export function PlanView({ data, issues }: { data: PlanData; issues: Issue[] }) 
 						<tbody>
 							{(data.rules.phases || []).map(ph => {
 								const ns = ph.release ? data.nodes.filter(n => n.phase === ph.id) : [];
-								const own = ph.key_prefix ? issues.filter(i => i.key?.startsWith(ph.key_prefix!)) : [];
-								const total = ph.release ? ns.length : own.length;
-								const dn = ph.release
-									? ns.filter(n => n.status === "done").length
-									: own.filter(i => i.state === "closed").length;
+								const items = ph.key_prefix ? data.phase_items?.[ph.id] : undefined;
+								const total = ph.release ? ns.length : (items?.total ?? 0);
+								const dn = ph.release ? ns.filter(n => n.status === "done").length : (items?.done ?? 0);
 								return (
 									<tr key={ph.id}>
 										<td>{ph.id}</td>

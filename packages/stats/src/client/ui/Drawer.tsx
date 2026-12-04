@@ -1,6 +1,8 @@
 import { X } from "lucide-react";
 import { type ReactNode, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
+import { enterOverlay } from "./overlay-stack";
+import { useElementScrollAnchor } from "./scroll-anchor";
 
 export interface DrawerProps {
 	open: boolean;
@@ -22,13 +24,17 @@ export function Drawer({ open, onClose, title, subtitle, actions, width, childre
 	const onCloseRef = useRef(onClose);
 	onCloseRef.current = onClose;
 	const panelRef = useRef<HTMLDivElement>(null);
+	const bodyRef = useRef<HTMLDivElement>(null);
+	// The body scrolls: keep its first visible block still while the content changes.
+	useElementScrollAnchor(bodyRef, open);
 
 	useEffect(() => {
 		if (!open) return;
 		const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 		panelRef.current?.focus();
+		const overlay = enterOverlay();
 		const onKey = (e: KeyboardEvent) => {
-			if (e.key === "Escape") {
+			if (e.key === "Escape" && overlay.isTop()) {
 				e.preventDefault();
 				onCloseRef.current();
 			}
@@ -36,6 +42,7 @@ export function Drawer({ open, onClose, title, subtitle, actions, width, childre
 		window.addEventListener("keydown", onKey);
 		return () => {
 			window.removeEventListener("keydown", onKey);
+			overlay.release();
 			opener?.focus();
 		};
 	}, [open]);
@@ -69,7 +76,9 @@ export function Drawer({ open, onClose, title, subtitle, actions, width, childre
 						<X size={16} />
 					</button>
 				</header>
-				<div className="drawer-body">{children}</div>
+				<div ref={bodyRef} className="drawer-body">
+					{children}
+				</div>
 			</div>
 		</>,
 		document.body,

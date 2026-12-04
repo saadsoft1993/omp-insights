@@ -20,6 +20,18 @@
 	box-shadow: var(--shadow-3);
 	animation: rise var(--dur-3) var(--ease-out) both;
 	overflow: hidden;
+	display: flex;
+	flex-direction: column;
+	max-height: calc(100dvh - 32px);
+}
+
+.modal:focus {
+	outline: none;
+}
+
+.modal-header,
+.modal-footer {
+	flex: none;
 }
 
 .modal-header {
@@ -37,6 +49,8 @@
 }
 
 .modal-body {
+	min-height: 0;
+	overflow-y: auto;
 	padding: 4px 18px 16px;
 	color: var(--ink-2);
 	display: flex;
@@ -51,4 +65,9 @@
 	padding: 12px 18px;
 	border-top: 1px solid var(--line-1);
 	background: color-mix(in srgb, var(--card) 60%, transparent);
+}
+
+.modal .btn[aria-disabled="true"] {
+	opacity: 0.5;
+	cursor: not-allowed;
 }

@@ -63,4 +63,42 @@ describe("trace ETag", () => {
 		const revalidated = await handleApi(new Request(url, { headers: { "If-None-Match": responseEtag! } }));
 		expect(revalidated.status).toBe(304);
 	});
+
+	it("rebuilds after an append that keeps the root mtime, so the memo and the ETag agree", async () => {
+		const dir = path.join(getSessionsDir(), PROJECT);
+		await fs.mkdir(dir, { recursive: true });
+		const rootFile = path.join(dir, "1700000000000_size.jsonl");
+		const entry = (index: number) =>
+			JSON.stringify({
+				type: "message",
+				id: `a${index}`,
+				parentId: index ? `a${index - 1}` : null,
+				timestamp: new Date(T + index + 1).toISOString(),
+				message: {
+					role: "assistant",
+					timestamp: T + index,
+					completedAt: T + index + 1,
+					content: [{ type: "text", text: "done" }],
+				},
+			});
+		const header = JSON.stringify({ type: "session", version: 3, id: "s", timestamp: new Date(T).toISOString() });
+		await Bun.write(rootFile, `${header}\n${entry(0)}\n`);
+		// A whole-second mtime survives a utimes round trip exactly.
+		await fs.utimes(rootFile, 1_700_000_100, 1_700_000_100);
+		const before = await fs.stat(rootFile);
+		const first = await buildSessionTrace(rootFile);
+
+		await fs.appendFile(rootFile, `${entry(1)}\n`);
+		await fs.utimes(rootFile, 1_700_000_100, 1_700_000_100);
+		const after = await fs.stat(rootFile);
+		expect(after.mtimeMs).toBe(before.mtimeMs);
+		expect(after.size).toBeGreaterThan(before.size);
+
+		const second = await buildSessionTrace(rootFile);
+		const current = await traceFingerprintForEtag(rootFile);
+		expect(second.tracks[0].spans.length).toBeGreaterThan(first.tracks[0].spans.length);
+		expect(second.etag).not.toBe(first.etag);
+		expect(second.etag).toContain(`:${after.size}:`);
+		expect(current?.rootSize).toBe(after.size);
+	});
 });

@@ -1,5 +1,19 @@
 import { Play, Plus } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CrewMembers } from "../components/CrewMembers";
+import {
+	arrangeCrews,
+	crewCounts,
+	crewKey,
+	crewSupervisorLine,
+	readCrewOpen,
+	writeCrewOpen,
+} from "../data/crew-groups";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { machineCues, machineStateOf, serverNow, useSecondTicker } from "../app/machine-state";
+import { streamCue, useHubStreamStatus } from "../data/hub-stream-state";
+import { useSessionGone } from "../data/session-gone";
+import { useStickyPins } from "../data/sticky";
+import { useSettled } from "../ui/scroll-activity";
 import {
 	ALL_MACHINES,
 	type FleetMachine,
@@ -8,11 +22,14 @@ import {
 	useFleet,
 	useSelectedMachine,
 } from "../app/machine";
+import { attentionRows, openDecisionKeys, pruneAnswers } from "../data/crew-attention";
 import { formatCost } from "../data/formatters";
+import { ownerNameOf, usePrincipal } from "../data/me";
 import {
 	createProject,
 	getHubLink,
 	getHubProjects,
+	getHubCrewAttention,
 	getHubSessions,
 	getProjectParents,
 	type HubProject,
@@ -31,16 +48,6 @@ import {
 	subagentsFailure,
 	subagentsUnavailable,
 } from "../data/session-subagents";
-import {
-	type NotesChoice,
-	outcomeText,
-	PENDING_TEXT,
-	type PlanNotesAccepted,
-	pollPlanNotes,
-	postPlanNotes,
-} from "../data/session-plan-notes";
-import { ApiError } from "../api";
-import { newMessageId } from "../data/session-ask";
 import { createAndStartProject, sessionOpenUrl, validProjectName } from "../data/session-start";
 import {
 	sessionsSubtitle,
@@ -55,6 +62,7 @@ import {
 	shortModelName,
 } from "../data/session-view";
 import {
+	Badge,
 	EmptyState,
 	formatCompactDuration,
 	LabelCell,
@@ -65,11 +73,14 @@ import {
 	RelativeDateCell,
 	SearchInput,
 	StatusCell,
+	StatusLine,
 	Table,
 	TableSkeleton,
 } from "../ui";
 import { ago, type Notice, NoticeLine } from "./hub-common";
-import { type NotesJob, SessionDrawer } from "./SessionDrawer";
+import { usePlanNotesJobs } from "./PlanNotesJobs";
+import { AttentionPanel, type AnswerBoard, type DrawerView } from "./AttentionPanel";
+import { SessionDrawer } from "./SessionDrawer";
 
 export interface SessionsRouteProps {
 	active: boolean;
@@ -109,28 +120,59 @@ function machineColor(name: string): string {
 }
 
 export function SessionsRoute({ active, selected, onSelect }: SessionsRouteProps) {
+	const principal = usePrincipal();
+	const owner = ownerNameOf(principal.person);
 	// The hub's own aggregated list (every machine in fleet mode); the header machine filters it here.
 	const sessions = useQuery(["hub-sessions"], ({ signal }) => getHubSessions(signal), {
 		enabled: active,
 		pollMs: REFRESH_MS,
 		scope: "local",
+		streamed: true,
+	});
+	// Runs that need the owner (owner only: a person's session never asks the hub for it). A hub without the endpoint
+	// answers an error, which simply lists none.
+	const attention = useQuery(["hub-crew-attention"], ({ signal }) => getHubCrewAttention(signal), {
+		enabled: active && principal.kind === "owner",
+		pollMs: REFRESH_MS,
+		scope: "local",
+		countsAsPagePolling: false,
+		streamed: true,
 	});
 	const fleet = useFleet();
 	const picked = useSelectedMachine();
 	const all = !fleet || picked === undefined || picked === ALL_MACHINES;
 	const [notice, setNotice] = useState<Notice | null>(null);
 	const [filter, setFilter] = useState("");
-	const [expanded, setExpanded] = useState<string | null>(null);
+	// Open non-crew rows (one at a time). A crew group's own choice is kept apart, so opening a row never closes it.
+	const [plainOpen, setPlainOpen] = useState<ReadonlySet<string>>(new Set());
+	const [crewOpen, setCrewOpen] = useState<Record<string, boolean>>(readCrewOpen);
 	const [starting, setStarting] = useState(false);
-	const [notesJobs, setNotesJobs] = useState<Record<string, NotesJob>>({});
-	const data = sessions.data;
-	const pollers = useRef(new Map<string, AbortController>());
+	const notes = usePlanNotesJobs(sessions.refetch);
+	// While a finger is scrolling the list, updates wait until the scroll settles.
+	const data = useSettled(sessions.data);
+	// Ages are measured on the hub's clock: its `now`, plus the time since this page received it.
+	const serverClock = serverNow(data?.now, sessions.updatedAt);
+	// What was typed (and sent) per decision lives here, so a refetch of the rows never loses it.
+	const [drafts, setDrafts] = useState<Record<string, string>>({});
+	const [sentAnswers, setSentAnswers] = useState<Record<string, number>>({});
+	const board = useMemo<AnswerBoard>(
+		() => ({
+			drafts,
+			sent: sentAnswers,
+			setDraft: (key, text) => setDrafts(d => ({ ...d, [key]: text })),
+			markSent: (key, at) => setSentAnswers(d => ({ ...d, [key]: at })),
+		}),
+		[drafts, sentAnswers],
+	);
+	const runs = attention.data?.runs;
+	const strays = useMemo(() => attentionRows(data?.sessions ?? [], runs), [data, runs]);
+	// Once the supervisor has recorded an answer its decision leaves the list: the box and its "Sent" note go too.
 	useEffect(() => {
-		const running = pollers.current;
-		return () => {
-			for (const controller of running.values()) controller.abort();
-		};
-	}, []);
+		if (!data) return;
+		const open = openDecisionKeys([...data.sessions, ...strays]);
+		setDrafts(d => pruneAnswers(d, open));
+		setSentAnswers(d => pruneAnswers(d, open));
+	}, [data, strays]);
 
 	const names = useMemo(() => {
 		const map = new Map<string, string>();
@@ -140,21 +182,38 @@ export function SessionsRoute({ active, selected, onSelect }: SessionsRouteProps
 	}, [fleet, data?.machines]);
 	const nameOf = useCallback((s: HubSession) => names.get(s.machine ?? "") ?? s.machine ?? "This machine", [names]);
 
+	const scoped = useMemo(
+		() => [...(data?.sessions ?? []), ...strays].filter(s => all || s.machine === picked),
+		[data, strays, all, picked],
+	);
+	// Members nest under their supervisor's row; a match on a member keeps its supervisor listed.
+	const arranged = useMemo(() => arrangeCrews(scoped), [scoped]);
 	const rows = useMemo(() => {
-		const list = data?.sessions ?? [];
-		return list.filter(s => (all || s.machine === picked) && matchesFilter(s, filter, nameOf(s)));
-	}, [data?.sessions, all, picked, filter, nameOf]);
-	const scoped = useMemo(() => (data?.sessions ?? []).filter(s => all || s.machine === picked), [data, all, picked]);
+		const hit = (s: HubSession) => matchesFilter(s, filter, nameOf(s));
+		return arranged.rows.filter(s => hit(s) || (arranged.childrenOf.get(rowKey(s))?.some(hit) ?? false));
+	}, [arranged, filter, nameOf]);
+	const crewIsOpen = (s: HubSession & { crew: NonNullable<HubSession["crew"]> }) =>
+		filter.trim() !== "" || (crewOpen[crewKey(s)] ?? true);
 
 	// The URL names a session id; an execute moves the instance to a new id, so follow the instance.
 	const followed = useRef<{ machine?: string; instanceId: string } | null>(null);
-	const current = useMemo(() => {
+	const listed = useMemo(() => {
 		if (!selected || !data) return undefined;
 		const direct = data.sessions.find(s => sessionKey(s) === selected || s.instanceId === selected);
 		if (direct) return direct;
 		const f = followed.current;
 		return f ? data.sessions.find(s => s.instanceId === f.instanceId && s.machine === f.machine) : undefined;
 	}, [selected, data]);
+	// One payload that misses the session is not its end: the drawer keeps the last known row until two payloads in a row
+	// and five seconds say it is gone.
+	const gone = useSessionGone(selected, listed !== undefined, data?.now, sessions.refetch);
+	const lastListed = useRef<{ selected: string | null; session: HubSession | undefined }>({
+		selected: null,
+		session: undefined,
+	});
+	if (lastListed.current.selected !== selected) lastListed.current = { selected, session: undefined };
+	if (listed) lastListed.current.session = listed;
+	const current = listed ?? (selected && !gone ? lastListed.current.session : undefined);
 	useEffect(() => {
 		if (current) followed.current = { machine: current.machine, instanceId: current.instanceId };
 		if (current && selected && sessionKey(current) !== selected && current.instanceId !== selected)
@@ -169,125 +228,64 @@ export function SessionsRoute({ active, selected, onSelect }: SessionsRouteProps
 		});
 	};
 
-	const jobKey = (s: HubSession) => `${s.machine ?? ""}:${s.instanceId}`;
-	const setJob = (key: string, job: NotesJob) => setNotesJobs(jobs => ({ ...jobs, [key]: job }));
-
-	/** Read-only polling of one request; also what "Check again" runs. Never sends the approval again. */
-	const follow = (
-		key: string,
-		instanceId: string,
-		requestId: string,
-		machine: string | undefined,
-		controller: AbortController,
-	) => {
-		setJob(key, { state: "pending", tone: "warn", text: PENDING_TEXT });
-		pollPlanNotes({ instanceId, requestId, machine, signal: controller.signal })
-			.then(outcome => {
-				if (controller.signal.aborted) return;
-				setJob(key, {
-					state: "done",
-					tone:
-						outcome.state === "sent"
-							? "ok"
-							: outcome.state === "unknown" || outcome.state === "unconfirmed"
-								? "warn"
-								: "bad",
-					text: outcomeText(outcome),
-					...(outcome.state === "unknown" || outcome.state === "unconfirmed"
-						? { recheck: { instanceId, requestId, machine } }
-						: {}),
-				});
-				sessions.refetch();
-			})
-			.catch(() => undefined)
-			.finally(() => {
-				if (pollers.current.get(key) === controller) pollers.current.delete(key);
-			});
-	};
-
-	/** The controller is registered before the POST, so leaving the page aborts a late reply's follow-up too. */
-	const claim = (key: string) => {
-		pollers.current.get(key)?.abort();
-		const controller = new AbortController();
-		pollers.current.set(key, controller);
-		return controller;
-	};
-
-	const startNotes = async (
-		s: HubSession,
-		request: { reviewId: string; choice: NotesChoice; notes: string; role?: string },
-	) => {
-		const key = jobKey(s);
-		const requestId = newMessageId("plan");
-		const controller = claim(key);
-		let accepted: PlanNotesAccepted | "in-use";
-		try {
-			accepted = await postPlanNotes(
-				s.instanceId,
-				{ sessionId: s.sessionId ?? "", requestId, ...request },
-				s.machine,
-			);
-		} catch (error) {
-			// Already submitted under this id (a network retry): follow it instead of failing.
-			if (!(error instanceof ApiError && error.code === "request_in_use")) {
-				if (pollers.current.get(key) === controller) pollers.current.delete(key);
-				throw error;
-			}
-			accepted = "in-use";
-		}
-		if (controller.signal.aborted) return;
-		if (accepted !== "in-use" && accepted.notes === "sent") {
-			pollers.current.delete(key);
-			setJob(key, { state: "done", tone: "ok", text: outcomeText({ state: "sent" }) });
-			return;
-		}
-		if (accepted !== "in-use" && accepted.notes === "failed") {
-			pollers.current.delete(key);
-			setJob(key, {
-				state: "done",
-				tone: "bad",
-				text: outcomeText({ state: "failed", reason: accepted.reason ?? "no reason given" }),
-			});
-			return;
-		}
-		follow(key, s.instanceId, requestId, s.machine, controller);
-	};
-
-	const recheckNotes = (s: HubSession) => {
-		const key = jobKey(s);
-		const job = notesJobs[key];
-		if (!job?.recheck) return;
-		const { instanceId, requestId, machine } = job.recheck;
-		follow(key, instanceId, requestId, machine, claim(key));
-	};
-
-	const unreachable = (data?.machines ?? []).filter(m => !m.ok && (all || m.id === picked));
-	const held = (data?.machines ?? []).filter(m => m.ok && m.stale === true && (all || m.id === picked));
+	// Every machine cue (held, unreachable, connecting) goes in the status line: a fixed place, never an inserted banner.
+	const shownMachines = (data?.machines ?? []).filter(m => all || m.id === picked);
+	const cues = machineCues(
+		shownMachines,
+		data ? { now: data.now, receivedAt: sessions.updatedAt } : undefined,
+		useSecondTicker(shownMachines.some(m => machineStateOf(m) === "held")),
+	);
+	const streamStatus = useHubStreamStatus();
+	const stream = streamCue(streamStatus, useSecondTicker(streamStatus.phase === "lost"));
+	const cueText = [stream?.text, ...cues.map(cue => cue.text)].filter(Boolean).join(" · ");
+	const cueExplained = cues.some(cue => cue.state === "unreachable")
+		? `${cueText}. Rows of an unreachable machine are the last known state, greyed, with every control off.`
+		: cueText;
 	// Under All machines every machine gets a group: one without sessions says so instead of vanishing. With no
 	// sessions anywhere the table's own empty state shows instead, with its Start action.
 	const emptyGroups =
 		fleet && all && data && !filter && scoped.length > 0
-			? (data.machines ?? fleet.map((m): HubSessionsMachine => ({ id: m.id, name: m.name, ok: m.ok })))
+			? (
+					data.machines ??
+					fleet.map((m): HubSessionsMachine => ({ id: m.id, name: m.name, ok: m.ok, state: m.state, at: m.at }))
+				)
 					.filter(m => !scoped.some(s => s.machine === m.id))
-					.map(m => ({
-						key: m.id,
-						label: (
-							<MachineCell
-								name={m.name}
-								color={machineColor(m.name)}
-								reachable={m.ok !== false}
-								lastKnown={m.ok !== false && m.stale === true}
-								since={m.staleSince}
-							/>
-						),
-						note:
-							m.ok === false
-								? `${m.name} is unreachable; its sessions are unknown`
-								: `${m.name}: no live sessions`,
-					}))
+					.map(m => {
+						const cue = machineCues([m], data ? { now: data.now, receivedAt: sessions.updatedAt } : undefined)[0];
+						return {
+							key: m.id,
+							label: (
+								<MachineCell
+									name={m.name}
+									color={machineColor(m.name)}
+									state={machineStateOf(m)}
+									since={m.at ?? m.staleSince}
+								/>
+							),
+							note:
+								cue?.state === "unreachable"
+									? `${m.name} is unreachable; its sessions are unknown`
+									: `${m.name}: no live sessions${cue ? ` (${cue.short})` : ""}`,
+						};
+					})
 			: undefined;
 	const down = current ? machineDown(current, data?.machines) : null;
+	/** "Waiting for you" for a row that needs the owner: in the table (`drawer` null) or at the top of its drawer. */
+	const waitingPanel = (s: HubSession, drawer: DrawerView | null) => (
+		<AttentionPanel
+			session={s}
+			now={serverClock}
+			machineName={nameOf(s)}
+			locked={machineDown(s, data?.machines) ? `${nameOf(s)} is unreachable, so nothing can be sent.` : null}
+			board={board}
+			drawer={drawer}
+			onOpen={() => open(s, false)}
+			onChanged={sessions.refetch}
+		/>
+	);
 	const live = !sessions.error && !sessions.stale;
+	const rowDown = (s: HubSession) => machineDown(s, data?.machines) !== null;
+	const pinned = useStickyPins(rows, rowKey, needsYou);
 
 	return (
 		<div className="page">
@@ -295,7 +293,11 @@ export function SessionsRoute({ active, selected, onSelect }: SessionsRouteProps
 				title="Sessions"
 				description={
 					data
-						? `Live omp sessions ${fleet ? (all ? "on every machine" : `on ${names.get(picked ?? "") ?? picked}`) : "on this machine"}. Updated ${new Date(data.now).toLocaleTimeString()} · refreshes every 5 seconds.`
+						? `Live omp sessions ${fleet ? (all ? "on every machine" : `on ${names.get(picked ?? "") ?? picked}`) : "on this machine"}. ${
+								streamStatus.phase === "live"
+									? "Updates live."
+									: `Updated ${new Date(data.now).toLocaleTimeString()} · refreshes every ${REFRESH_MS / 1000} seconds.`
+							}`
 						: `Live omp sessions ${fleet ? "on every machine" : "on this machine"}.`
 				}
 				actions={
@@ -303,36 +305,20 @@ export function SessionsRoute({ active, selected, onSelect }: SessionsRouteProps
 						<a className="btn" data-variant="ghost" href="#/history">
 							Old sessions
 						</a>
-						<button type="button" className="btn" data-variant="primary" onClick={() => setStarting(true)}>
-							<Plus size={14} /> Start a session
-						</button>
+						{!data?.empty && (
+							<button type="button" className="btn" data-variant="primary" onClick={() => setStarting(true)}>
+								<Plus size={14} /> Start a session
+							</button>
+						)}
 					</>
 				}
 			/>
-			{unreachable.length > 0 && (
-				<p className="sd-unreachable" role="status">
-					{unreachable
-						.map(
-							m =>
-								`${m.name} is unreachable${m.staleSince ? ` since ${new Date(m.staleSince).toLocaleTimeString()}` : ""}`,
-						)
-						.join("; ")}
-					. {unreachable.length === 1 ? "Its" : "Their"} rows are the last known state, greyed, with every control
-					off.
-				</p>
-			)}
-			{held.length > 0 && (
-				<p className="dim" role="status">
-					{held
-						.map(
-							m =>
-								`${m.name} missed its last check${m.staleSince ? ` (last answer ${new Date(m.staleSince).toLocaleTimeString()})` : ""}`,
-						)
-						.join("; ")}
-					. {held.length === 1 ? "Its" : "Their"} rows are the last known state; controls stay on while the hub
-					reconnects.
-				</p>
-			)}
+			<StatusLine
+				tone={cues.some(cue => cue.state === "unreachable") ? "bad" : (stream?.tone ?? "dim")}
+				title={cueExplained}
+			>
+				{cueText || null}
+			</StatusLine>
 			<NoticeLine notice={notice} />
 			<Table<HubSession>
 				variant="std"
@@ -343,6 +329,7 @@ export function SessionsRoute({ active, selected, onSelect }: SessionsRouteProps
 								scoped,
 								(data.machines ?? []).filter(m => all || m.id === picked),
 								rows.length,
+								{ now: data.now, receivedAt: sessions.updatedAt },
 							)
 						: undefined
 				}
@@ -357,12 +344,17 @@ export function SessionsRoute({ active, selected, onSelect }: SessionsRouteProps
 				empty={
 					filter ? (
 						<EmptyState title="No session matches" hint={`Nothing matches “${filter}”.`} />
+					) : data?.empty ? (
+						<EmptyState
+							title={data.empty}
+							hint={`Ask ${owner} to share a session, a project or a machine with you.`}
+						/>
 					) : (
 						<EmptyState title="No live omp sessions" hint="Start one, or run omp on a machine." />
 					)
 				}
 				emptyAction={
-					filter ? (
+					data?.empty && !filter ? undefined : filter ? (
 						<button type="button" className="btn" data-size="sm" onClick={() => setFilter("")}>
 							Clear the filter
 						</button>
@@ -374,11 +366,29 @@ export function SessionsRoute({ active, selected, onSelect }: SessionsRouteProps
 				}
 				initialSort={{ key: "started", dir: "desc" }}
 				emptyGroups={emptyGroups}
-				pinned={s => !s.stale && needsYou(s)}
+				pinned={pinned}
 				stale={s => Boolean(s.stale)}
-				selectedKey={current ? rowKey(current) : null}
-				onRowClick={s => onSelect(sessionKey(s))}
-				onToggle={s => setExpanded(on => (on === rowKey(s) ? null : rowKey(s)))}
+				selectedKey={
+					current
+						? arranged.rows.some(s => rowKey(s) === rowKey(current))
+							? rowKey(current)
+							: (arranged.groupOf.get(rowKey(current)) ?? rowKey(current))
+						: null
+				}
+				onRowClick={s => {
+					if (!s.attentionOnly) onSelect(sessionKey(s));
+				}}
+				onToggle={s => {
+					const k = rowKey(s);
+					if (s.crew?.role === "supervisor") {
+						const key = crewKey({ machine: s.machine, crew: s.crew });
+						const next = { ...crewOpen, [key]: !(crewOpen[key] ?? true) };
+						setCrewOpen(next);
+						writeCrewOpen(next);
+						return;
+					}
+					setPlainOpen(on => (on.has(k) ? new Set() : new Set([k])));
+				}}
 				group={
 					fleet && all
 						? s => {
@@ -391,9 +401,8 @@ export function SessionsRoute({ active, selected, onSelect }: SessionsRouteProps
 											<MachineCell
 												name={name}
 												color={machineColor(name)}
-												reachable={m?.ok !== false}
-												lastKnown={machineHeld(s, data?.machines)}
-												since={m?.staleSince}
+												state={m ? machineStateOf(m) : undefined}
+												since={m?.at ?? m?.staleSince}
 											/>
 										</>
 									),
@@ -401,26 +410,76 @@ export function SessionsRoute({ active, selected, onSelect }: SessionsRouteProps
 							}
 						: undefined
 				}
-				expanded={s =>
-					expanded === rowKey(s) ? (
+				expanded={s => {
+					const subagents = () => (
 						<SessionSubagents
 							session={s}
 							machineName={nameOf(s)}
-							down={machineDown(s, data?.machines) !== null}
+							down={rowDown(s)}
 							parentLive={live && !s.stale}
 						/>
-					) : null
-				}
+					);
+					// While a row's drawer is open its panel is the strip at the top of the drawer: one per session.
+					const panel =
+						needsYou(s) && !(current !== undefined && rowKey(current) === rowKey(s))
+							? waitingPanel(s, null)
+							: null;
+					const withPanel = (body: ReactNode) =>
+						panel ? (
+							<>
+								{panel}
+								{body}
+							</>
+						) : (
+							body
+						);
+					if (s.crew?.role === "supervisor")
+						return withPanel(
+							crewIsOpen({ ...s, crew: s.crew }) ? (
+								<CrewMembers
+									supervisor={s}
+									members={arranged.childrenOf.get(rowKey(s)) ?? []}
+									sessions={scoped}
+									selected={current ? sessionKey(current) : null}
+									now={serverClock}
+									onSelect={onSelect}
+									subagents={subagents}
+									rowDown={rowDown}
+								/>
+							) : null,
+						);
+					return withPanel(plainOpen.has(rowKey(s)) ? subagents() : null);
+				}}
 				columns={[
 					{
 						key: "session",
 						header: "Session",
 						sort: s => sessionDisplayName(s).toLowerCase(),
 						render: s => {
-							const status = sessionStatus(s);
+							const status = sessionStatus(s, rowDown(s));
+							const crew = s.crew;
+							const down = crew?.role === "supervisor" ? crewCounts(crew).down : 0;
+							const tone = down > 0 ? "warn" : status.tone;
+							const title = crew?.title.toLowerCase();
+							const tab =
+								crew && s.herdr?.tab && title && s.herdr.tab.toLowerCase().includes(title)
+									? null
+									: (s.herdr?.tab ?? null);
+							const lead = !crew
+								? []
+								: s.attentionOnly
+									? [`crew ${crew.run}${crew.project ? ` · ${crew.project}` : ""}`, "supervisor not running"]
+									: crew.role === "supervisor"
+										? [crewSupervisorLine(crew)]
+										: [
+												arranged.groupOf.has(rowKey(s))
+													? `crew ${crew.run} · ${crew.title}`
+													: `crew ${crew.run} · supervisor session not listed`,
+											];
 							const sub = [
-								s.herdr?.workspace ? "herdr" : null,
-								s.herdr?.tab ?? null,
+								...lead,
+								crew?.role === "supervisor" ? null : s.herdr?.workspace ? "herdr" : null,
+								crew?.role === "supervisor" ? null : tab,
 								s.agentsRunning
 									? `${s.agentsRunning} subagent${s.agentsRunning === 1 ? "" : "s"} running`
 									: null,
@@ -429,14 +488,17 @@ export function SessionsRoute({ active, selected, onSelect }: SessionsRouteProps
 							return (
 								<LabelCell
 									lead={
-										<span
-											className="sd-dot"
-											data-tone={status.tone}
-											data-live={status.live}
-											aria-hidden="true"
-										/>
+										<span className="sd-dot" data-tone={tone} data-live={status.live} aria-hidden="true" />
 									}
-									primary={sessionDisplayName(s)}
+									primary={
+										crew?.role === "supervisor" ? (
+											<>
+												{sessionDisplayName(s)} <Badge tone="accent">Crew</Badge>
+											</>
+										) : (
+											sessionDisplayName(s)
+										)
+									}
 									secondary={sub.length ? sub.join(" · ") : (s.workspace ?? "Other")}
 								/>
 							);
@@ -455,9 +517,12 @@ export function SessionsRoute({ active, selected, onSelect }: SessionsRouteProps
 										<MachineCell
 											name={shortMachineName(nameOf(s))}
 											color={machineColor(nameOf(s))}
-											reachable={machineDown(s, data?.machines) === null}
+											reachable={!rowDown(s)}
 											lastKnown={machineHeld(s, data?.machines)}
-											since={data?.machines?.find(m => m.id === s.machine)?.staleSince}
+											since={
+												data?.machines?.find(m => m.id === s.machine)?.at ??
+												data?.machines?.find(m => m.id === s.machine)?.staleSince
+											}
 										/>
 									),
 								},
@@ -476,9 +541,9 @@ export function SessionsRoute({ active, selected, onSelect }: SessionsRouteProps
 						width: 120,
 						header: "Status",
 						kind: "status",
-						sort: s => sessionStatus(s).label,
+						sort: s => sessionStatus(s, rowDown(s)).label,
 						render: s => {
-							const status = sessionStatus(s);
+							const status = sessionStatus(s, rowDown(s));
 							return (
 								<StatusCell tone={status.tone} live={status.live}>
 									{status.label}
@@ -509,7 +574,7 @@ export function SessionsRoute({ active, selected, onSelect }: SessionsRouteProps
 						kind: "date",
 						priority: 3,
 						sort: s => s.startedAt ?? null,
-						render: s => (s.startedAt ? <RelativeDateCell value={s.startedAt} now={data?.now} /> : "—"),
+						render: s => (s.startedAt ? <RelativeDateCell value={s.startedAt} now={serverClock} /> : "—"),
 					},
 					{
 						key: "activity",
@@ -520,7 +585,7 @@ export function SessionsRoute({ active, selected, onSelect }: SessionsRouteProps
 						sort: s => s.lastActivityAt ?? null,
 						render: s =>
 							s.lastActivityAt ? (
-								<RelativeDateCell value={s.lastActivityAt} now={data?.now} />
+								<RelativeDateCell value={s.lastActivityAt} now={serverClock} />
 							) : (
 								<span
 									title={
@@ -554,7 +619,7 @@ export function SessionsRoute({ active, selected, onSelect }: SessionsRouteProps
 					},
 				]}
 			/>
-			{selected && data && !current && (
+			{selected && data && !current && gone && (
 				<Modal open title="Session ended" onClose={() => onSelect(null)} cancelLabel="Back to sessions">
 					<p>
 						It is no longer running, or it stopped sharing. Its transcript stays on the machine: find it in Old
@@ -566,7 +631,7 @@ export function SessionsRoute({ active, selected, onSelect }: SessionsRouteProps
 				<SessionDrawer
 					key={`${current.machine ?? ""}:${current.instanceId}`}
 					session={current}
-					now={data?.now ?? Date.now()}
+					now={serverClock}
 					machineName={nameOf(current)}
 					down={down}
 					active={active}
@@ -577,9 +642,13 @@ export function SessionsRoute({ active, selected, onSelect }: SessionsRouteProps
 						setNotice(n);
 						onSelect(null);
 					}}
-					notesJob={notesJobs[jobKey(current)] ?? null}
-					startNotes={startNotes}
-					onRecheckNotes={() => recheckNotes(current)}
+					onShared={setNotice}
+					notesJob={notes.job(current)}
+					startNotes={notes.start}
+					onRecheckNotes={() => notes.recheck(current)}
+					attention={view =>
+						needsYou(current) ? waitingPanel(current, { tab: view.tab, showSummary: view.showSummary }) : null
+					}
 				/>
 			)}
 			<StartDialog

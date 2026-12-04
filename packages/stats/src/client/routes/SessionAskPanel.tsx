@@ -1,4 +1,7 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
+import { answeredKey, markAnswered, useAnswered } from "../data/answered";
+import { useRowChangeRefetch } from "../data/row-refetch";
+import { askDraftKey, askDrafts } from "../data/ask-drafts";
 import type { HubSession } from "../data/hub";
 import {
 	deliver,
@@ -7,6 +10,7 @@ import {
 	answerProblems,
 	answerSessionAsk,
 	askFailure,
+	type AskBlock,
 	type AskField,
 	type AskOthers,
 	type AskValues,
@@ -22,7 +26,10 @@ import {
 	WAIT_MODE_TEXT,
 } from "../data/session-ask";
 import { type CapabilityState, isPluginTooOld, updateHubHint, updatePluginHint } from "../data/session-capabilities";
+import { askContext, type HubBrief } from "../data/session-brief";
+import { cfAskFields, TAILNET_NOTE, useCfRemote, useListenerScope } from "../data/listener-scope";
 import { CapabilityChecking } from "./CapabilityChecking";
+import { PlanMarkdown } from "./PlanMarkdown";
 
 export interface AskPanelProps {
 	session: HubSession;
@@ -36,6 +43,12 @@ export interface AskPanelProps {
 	waitingText: string;
 	onOpen: () => void;
 	onChanged: () => void;
+	/** The session's brief, when it is known: gives the question a headline and the agent's message before it. */
+	brief?: HubBrief | null;
+	/** When set, the question is shown as text only and this note stands in for the form (the drawer has the form). */
+	formNote?: string;
+	/** Shown beside `formNote` (a way to get to the form). */
+	formAction?: ReactNode;
 }
 
 type Result = { tone: "ok" | "bad" | "warn"; text: string } | null;
@@ -53,8 +66,13 @@ export function SessionAskPanel({
 	waitingText,
 	onOpen,
 	onChanged,
+	brief,
+	formNote: givenNote,
+	formAction,
 }: AskPanelProps) {
 	const sessionId = session.sessionId ?? "";
+	const cf = useListenerScope() === "cf";
+	const cfRemote = useCfRemote(session);
 	const machine = session.machine;
 	const [ask, setAsk] = useState<HubAsk | null>(null);
 	const [loadError, setLoadError] = useState<string | null>(null);
@@ -65,9 +83,8 @@ export function SessionAskPanel({
 	const [touched, setTouched] = useState(false);
 	const [busy, setBusy] = useState(false);
 	const [result, setResult] = useState<Result>(null);
-	/** The question was answered (by this page or elsewhere): the form stays off until a new question loads. */
-	const [done, setDone] = useState(false);
 	const busyRef = useRef(false);
+	const askRef = useRef<HubAsk | null>(null);
 	const seq = useRef(0);
 
 	const load = useCallback(
@@ -77,14 +94,20 @@ export function SessionAskPanel({
 			try {
 				const next = await getSessionAsk(sessionId, machine);
 				if (mine !== seq.current) return;
+				const before = askRef.current;
+				askRef.current = next;
 				setAsk(next);
 				setLoadError(null);
 				setPluginOld(false);
+				// The same question again (the row changed, the question did not): what was typed stays as it is.
+				if (before?.open && next.open && "askId" in before && "askId" in next && before.askId === next.askId)
+					return;
 				setTouched(false);
-				setDone(false);
 				if (!keepResult) setResult(null);
-				setValues(next.open && "fields" in next ? initialValues(next.fields) : {});
-				setOthers({});
+				const saved =
+					next.open && "fields" in next ? askDrafts.read(askDraftKey(machine, sessionId, next.askId)) : undefined;
+				setValues(saved?.values ?? (next.open && "fields" in next ? initialValues(next.fields) : {}));
+				setOthers(saved?.others ?? {});
 			} catch (error) {
 				if (mine !== seq.current) return;
 				if (isPluginTooOld(error)) setPluginOld(true);
@@ -104,7 +127,24 @@ export function SessionAskPanel({
 	}, [capability, sessionId, locked, load]);
 
 	const form = ask?.open && "fields" in ask ? ask : null;
-	const problems = form ? answerProblems(form.fields, values, others) : {};
+	// Answered here or in another panel for the same question (the drawer and the Inbox both draw it).
+	const sharedDone = useAnswered(
+		ask?.open && "askId" in ask ? answeredKey("ask", machine, sessionId, ask.askId) : null,
+	);
+	// Bounded: the hold ends on its own, and the form comes back with what was typed if the session still lists the question.
+	const done = sharedDone;
+	useRowChangeRefetch(session, capability === "on" && sessionId !== "" && !locked, () => void load(true));
+	// On the Cloudflare path only choices can be sent: free-text fields are left out, and a question that needs one (or
+	// that sits on another machine) is shown as text with a note instead of a form.
+	const cfFields = cf && form ? cfAskFields(form.fields) : null;
+	const formNote = givenNote ?? (cfRemote || cfFields?.blocked ? TAILNET_NOTE : undefined);
+	const fields = cfFields && !formNote ? cfFields.fields : (form?.fields ?? []);
+	const formAskId = form?.askId;
+	useEffect(() => {
+		if (formAskId && !formNote) askDrafts.write(askDraftKey(machine, sessionId, formAskId), { values, others });
+	}, [formAskId, formNote, values, others, machine, sessionId]);
+	const context = form ? askContext(brief ?? null, form.askId) : null;
+	const problems = form ? answerProblems(fields, values, others) : {};
 	const modeProblem =
 		interruptMode === undefined
 			? "Reading how this session takes messages…"
@@ -125,7 +165,7 @@ export function SessionAskPanel({
 		try {
 			const body = {
 				askId: form.askId,
-				answers: toAnswers(form.fields, values, others),
+				answers: toAnswers(fields, values, others),
 				messageId: newMessageId("ask"),
 			};
 			setResult({ tone: "warn", text: "Sending…" });
@@ -133,7 +173,10 @@ export function SessionAskPanel({
 				() => answerSessionAsk(sessionId, body, machine),
 				() => getMessageStatus(sessionId, body.messageId, machine),
 			);
-			if (delivered.state !== "failed") setDone(true);
+			if (delivered.state !== "failed") {
+				markAnswered(answeredKey("ask", machine, sessionId, body.askId));
+				askDrafts.clear(askDraftKey(machine, sessionId, body.askId));
+			}
 			setResult({
 				tone: delivered.state === "delivered" ? "ok" : delivered.state === "failed" ? "bad" : "warn",
 				text: deliveryText(delivered, "answer"),
@@ -141,7 +184,7 @@ export function SessionAskPanel({
 		} catch (error) {
 			const failure = askFailure(error);
 			if (failure.kind === "closed") {
-				setDone(true);
+				markAnswered(answeredKey("ask", machine, sessionId, form.askId));
 				setResult({ tone: "warn", text: failure.text });
 			} else if (failure.kind === "changed") {
 				setResult({ tone: "warn", text: failure.text });
@@ -169,8 +212,19 @@ export function SessionAskPanel({
 		</button>
 	);
 
+	// The drawer's own panel carries the capability messages; a second copy here would only repeat them.
+	if (formNote && capability !== "on")
+		return (
+			<div className="sd-callout" data-anchor="" data-tone="accent" role="region" aria-label="Question">
+				<div>
+					<b>Needs you</b> · {waitingText}
+				</div>
+				<p className="sd-hint">{formNote}</p>
+				{formAction}
+			</div>
+		);
 	return (
-		<div className="sd-callout" data-tone="accent" role="region" aria-label="Question">
+		<div className="sd-callout" data-anchor="" data-tone="accent" role="region" aria-label="Question">
 			<div>
 				<b>Needs you</b> · {waitingText}
 			</div>
@@ -211,26 +265,49 @@ export function SessionAskPanel({
 							</p>
 						</>
 					)}
-					{form && (
+					{form && context?.headline && <h4 className="sd-qhead">{context.headline}</h4>}
+					{form && context?.lead && (
+						<details open className="sd-lead">
+							<summary>The agent's message before asking</summary>
+							<PlanMarkdown content={context.lead.text} label="The agent's message before asking" />
+							{context.lead.truncated && (
+								<p className="sd-hint">Shortened; read it all in Open &amp; control.</p>
+							)}
+						</details>
+					)}
+					{form && formNote && (
+						<>
+							{askLayout(form.fields, form.layout, field => (
+								<AskFieldReadOnly key={`f-${field.name}`} field={field} />
+							))}
+							<p className="sd-hint">{formNote}</p>
+							{formAction}
+						</>
+					)}
+					{form && !formNote && (
 						<form
 							className="sd-ask"
+							data-anchor=""
 							onSubmit={event => {
 								event.preventDefault();
 								void submit();
 							}}
 						>
-							{form.fields.map(field => (
-								<AskFieldInput
-									key={field.name}
-									field={field}
-									value={values[field.name]}
-									other={others[field.name] ?? { on: false, text: "" }}
-									onOther={other => setOthers(current => ({ ...current, [field.name]: other }))}
-									disabled={busy || done || blocked !== null}
-									problem={touched ? (problems[field.name] ?? null) : null}
-									onChange={value => setValues(current => ({ ...current, [field.name]: value }))}
-								/>
-							))}
+							{(() => {
+								const input = (field: AskField) => (
+									<AskFieldInput
+										key={`f-${field.name}`}
+										field={field}
+										value={values[field.name]}
+										other={others[field.name] ?? { on: false, text: "" }}
+										onOther={other => setOthers(current => ({ ...current, [field.name]: other }))}
+										disabled={busy || done || blocked !== null}
+										problem={touched ? (problems[field.name] ?? null) : null}
+										onChange={value => setValues(current => ({ ...current, [field.name]: value }))}
+									/>
+								);
+								return askLayout(fields, form.layout, input);
+							})()}
 							{blocked && <p className="sd-hint">{blocked}</p>}
 							<div className="sd-row">
 								<button
@@ -257,6 +334,88 @@ export function SessionAskPanel({
 			)}
 		</div>
 	);
+}
+
+/**
+ * The question in reading order: the agent's own text blocks with each field where it placed it, then any field the
+ * layout did not place. `field` draws one field (an input in the form, plain text in the read-only view).
+ */
+function askLayout(fields: AskField[], layout: AskBlock[] | null, field: (f: AskField) => ReactNode): ReactNode[] {
+	if (!layout) return fields.map(field);
+	const byName = new Map(fields.map(f => [f.name, f]));
+	const used = new Set<string>();
+	const out = layout.map((block, i) => {
+		if (block.kind !== "field") return <AskContextBlock key={`b-${i}`} block={block} />;
+		const f = byName.get(block.name);
+		if (!f || used.has(f.name)) return null;
+		used.add(f.name);
+		return field(f);
+	});
+	return [...out, ...fields.filter(f => !used.has(f.name)).map(field)];
+}
+
+/** A field as text: its label and the choices it offers, with nothing to press. */
+function AskFieldReadOnly({ field }: { field: AskField }) {
+	return (
+		<div className="sd-field" data-readonly="true">
+			<p className="sd-qtext">
+				<b>{field.label || field.name}</b>
+			</p>
+			{field.options.length > 0 && (
+				<ul className="sd-qopts-ro">
+					{field.options.map(option => (
+						<li key={option.value}>{option.label}</li>
+					))}
+					{field.allowOther && <li>Other…</li>}
+				</ul>
+			)}
+		</div>
+	);
+}
+
+/** The question's own explanation, as plain React text (never the question's HTML). */
+function AskContextBlock({ block }: { block: AskBlock }) {
+	switch (block.kind) {
+		case "text":
+			return <p className="sd-qtext">{block.text}</p>;
+		case "heading":
+			return <h5>{block.text}</h5>;
+		case "list": {
+			const items = block.items.map((item, i) => <li key={`${i}-${item}`}>{item}</li>);
+			return block.ordered ? <ol>{items}</ol> : <ul>{items}</ul>;
+		}
+		case "table":
+			return (
+				<div className="sd-qtable-wrap">
+					<table className="sd-qtable">
+						{block.header.length > 0 && (
+							<thead>
+								<tr>
+									{block.header.map((cell, i) => (
+										<th key={i}>{cell}</th>
+									))}
+								</tr>
+							</thead>
+						)}
+						<tbody>
+							{block.rows.map((row, r) => (
+								<tr key={r}>
+									{row.map((cell, c) => (
+										<td key={c}>{cell}</td>
+									))}
+								</tr>
+							))}
+						</tbody>
+					</table>
+				</div>
+			);
+		case "code":
+			return <pre className="mono sd-qcode">{block.text}</pre>;
+		case "image":
+			return <p className="sd-hint">The question includes an image; see it in Open &amp; control.</p>;
+		default:
+			return null;
+	}
 }
 
 function AskFieldInput({

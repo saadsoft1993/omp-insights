@@ -1,6 +1,5 @@
 import { Copy, Link2, Plus, Share2 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
-import { encode } from "uqr";
+import { useEffect, useState } from "react";
 import { getMachineDevices, revokeFleetLinks, revokeMachineDevice, type FleetDevice } from "../data/devices";
 import {
 	createHubPairLink,
@@ -10,8 +9,9 @@ import {
 	revokeOtherHubDevices,
 } from "../data/hub";
 import { useQuery } from "../data/query";
-import { type Column, EmptyState, Modal, PageHeader, Table } from "../ui";
+import { type Column, EmptyState, Modal, PageHeader, QrCode, Table } from "../ui";
 import { Help, type Notice, NoticeLine } from "./hub-common";
+import { PauseAllPeople } from "./PauseAllPeople";
 import {
 	browserName,
 	machineOffline,
@@ -60,35 +60,9 @@ function countdown(ms: number): string {
 export function deviceKind(d: FleetDevice): { label: string; tone: "accent" | "ok" | "neutral" } {
 	if (d.source === "fleet-link") return { label: "Fleet link", tone: "accent" };
 	if (d.scope === "local") return { label: "Local link", tone: "neutral" };
+	if (d.scope === "cf") return { label: "Cloudflare", tone: "neutral" };
 	if (d.auto) return { label: "Auto-paired", tone: "ok" };
 	return { label: "Paired by code", tone: "neutral" };
-}
-
-/** The link as a QR code: black on white whatever the theme, so a phone camera can read it. */
-export function PairQr({ text }: { text: string }) {
-	const qr = useMemo(() => {
-		const { data } = encode(text, { ecc: "M", border: 0 });
-		const n = data.length;
-		let d = "";
-		for (let y = 0; y < n; y++) {
-			for (let x = 0; x < n; x++) {
-				if (data[y][x]) d += `M${x} ${y}h1v1h-1z`;
-			}
-		}
-		return { n, d };
-	}, [text]);
-	return (
-		<svg
-			className="pair-qr"
-			viewBox={`-4 -4 ${qr.n + 8} ${qr.n + 8}`}
-			role="img"
-			aria-label="QR code of the pairing link"
-			shapeRendering="crispEdges"
-		>
-			<rect x={-4} y={-4} width={qr.n + 8} height={qr.n + 8} fill="#fff" />
-			<path fill="#000" d={qr.d} />
-		</svg>
-	);
 }
 
 export function DevicesRoute({ active }: DevicesRouteProps) {
@@ -364,6 +338,7 @@ export function DevicesRoute({ active }: DevicesRouteProps) {
 				onRetry={devices.refetch}
 				polling={devices.polling}
 			/>
+			<PauseAllPeople />
 			<NoticeLine notice={notice} />
 			<Table
 				variant="std"
@@ -436,8 +411,12 @@ export function DevicesRoute({ active }: DevicesRouteProps) {
 						<>
 							<p>
 								{browserName(confirm.device.label)} ({confirm.device.id},{" "}
-								{confirm.device.scope === "tailnet" ? "tailnet" : "this Mac"}) loses access to{" "}
-								{confirm.device.machine.name}.
+								{confirm.device.scope === "tailnet"
+									? "tailnet"
+									: confirm.device.scope === "cf"
+										? "Cloudflare"
+										: "this Mac"}
+								) loses access to {confirm.device.machine.name}.
 							</p>
 							{confirm.device.current && !(confirmAuto && confirm.device.scope === "tailnet") && (
 								<p>This is the browser you are using: it goes back to the Pair screen.</p>
@@ -455,8 +434,8 @@ export function DevicesRoute({ active }: DevicesRouteProps) {
 									</p>
 									<p>
 										To keep it out, first turn auto-pair off on {confirm.device.machine.name}: remove{" "}
-										<code>OMP_HUB_AUTO_PAIR=1</code> from the hub's <code>.env</code> there and restart its
-										hub. Or remove the device from your Tailscale network.
+										<code>OMP_HUB_AUTO_PAIR=1</code> from the hub's environment there and restart its hub. Or
+										remove the device from your Tailscale network.
 									</p>
 								</div>
 							)}
@@ -611,7 +590,7 @@ function PairDialog({
 						<p>This link expired; create a new one.</p>
 					) : (
 						<>
-							<PairQr text={link.url} />
+							<QrCode text={link.url} label="QR code of the pairing link" />
 							<p className="hub-topic mono">{link.url}</p>
 							<p className="micro">Expires in {countdown(link.expiresAt - now)}</p>
 							<div className="ops-actions">

@@ -18,6 +18,7 @@ import { afterEach, beforeEach } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
 import { closeDb } from "@oh-my-pi/omp-stats/db";
+import { settleStatsLive } from "@oh-my-pi/omp-stats/live";
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 const XDG_KEYS = ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"] as const;
@@ -45,7 +46,10 @@ export function installStatsTestIsolation(prefix: string): StatsTestIsolation {
 		setAgentDir(path.join(os.homedir(), configDir, "agent"));
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
+		// Ingest a server started in this test may still be running (a stopped hub finishes the sync it began); let it
+		// end against this test's database and directories, not the next test's or the user's.
+		await settleStatsLive();
 		closeDb();
 		if (originalConfigDir === undefined) {
 			delete process.env.PI_CONFIG_DIR;

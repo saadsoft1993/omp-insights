@@ -1,6 +1,10 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { getListenerScope } from "../data/listener-store";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { noteUnauthorized } from "../data/pairing";
+import { isHubStreamLive, STREAMED_POLL_MS } from "../data/hub-stream-state";
+import { createOrderGate } from "../data/query-store";
 import { detectHub } from "../data/hub-presence";
+import { type MachineState, machineStateOf, parseMachineState } from "./machine-state";
 
 /**
  * Fleet mode. The hub in front of this page may front several machines (`GET /api/hub/machines` answers a
@@ -21,6 +25,13 @@ export interface FleetMachine {
 	stale?: boolean;
 	/** When the hub started holding this machine's last good answer (ms); the "last known as of" time. */
 	staleSince?: number | null;
+	/**
+	 * The hub's own health word (`fresh | quiet | held | unreachable | connecting`); every status cue reads it. An older hub
+	 * sends none: it is derived from `ok` / `stale`.
+	 */
+	state?: MachineState;
+	/** When the machine last answered well (ms), from the hub; null when unknown or sent by an older hub. */
+	at?: number | null;
 	latencyMs: number | null;
 	version: string | null;
 	lastOkAt: number | null;
@@ -68,14 +79,18 @@ export function parseMachines(body: unknown): FleetMachine[] | null {
 		if (typeof item !== "object" || item === null) return null;
 		const m = item as Record<string, unknown>;
 		if (typeof m.id !== "string" || !MACHINE_ID.test(m.id)) return null;
+		const ok = m.ok !== false;
+		const stale = ok && m.stale === true;
 		machines.push({
 			id: m.id,
 			name: typeof m.name === "string" && m.name ? m.name : m.id,
 			self: m.self === true,
-			ok: m.ok !== false,
+			ok,
 			// An unreachable machine also reports stale for a while; only a reachable one is "last known".
-			stale: m.ok !== false && m.stale === true,
-			staleSince: m.ok !== false && m.stale === true ? optionalNumber(m.staleSince) : null,
+			stale,
+			staleSince: stale ? optionalNumber(m.staleSince) : null,
+			state: parseMachineState(m.state) ?? machineStateOf({ ok, stale }),
+			at: optionalNumber(m.at),
 			latencyMs: optionalNumber(m.latencyMs),
 			version: versionText(m.version),
 			lastOkAt: optionalNumber(m.lastOkAt),
@@ -163,7 +178,10 @@ export function reloadSelection(): void {
 
 /** `""` without a fleet or machine, else `/m/<id>`. */
 export function machinePrefix(id?: string): string {
-	return fleet && id ? `/m/${id}` : "";
+	if (!fleet || !id) return "";
+	// Through Cloudflare this hub's own machine is reached unprefixed: its listener refuses every POST under /m/.
+	if (getListenerScope() === "cf" && fleet.some(machine => machine.self && machine.id === id)) return "";
+	return `/m/${id}`;
 }
 
 /** Path for the selected machine's per-machine API (`/api/stats/...`, `/api/events`, quota, jobs, ...). */
@@ -200,7 +218,13 @@ export function useFleetListProblem(): string | null {
 	return useSyncExternalStore(subscribe, fleetListProblem);
 }
 
+/** Consecutive failed machine-list refreshes; the note shows from the second. */
+let listFailures = 0;
+export const LIST_PROBLEM_AFTER_FAILURES = 2;
+
 function noteListProblem(problem: string | null): void {
+	if (problem === null) listFailures = 0;
+	else if (++listFailures < LIST_PROBLEM_AFTER_FAILURES) return;
 	if (problem === listProblem) return;
 	listProblem = problem;
 	emit();
@@ -211,12 +235,27 @@ function isAbort(error: unknown, signal: AbortSignal | undefined): boolean {
 	return signal?.aborted === true || name === "AbortError" || name === "TimeoutError";
 }
 
+const fleetGate = createOrderGate();
+
+/** When the machine list was last read or pushed. */
+let fleetKnownAt = 0;
+
+/** A `machines` frame from the hub stream: the same body as `GET /api/hub/machines`. */
+export function applyFleetFrame(body: unknown): void {
+	const parsed = parseMachines(body);
+	if (!parsed || !fleetGate.accept(null, body)) return;
+	noteListProblem(null);
+	fleetKnownAt = Date.now();
+	setFleet(parsed);
+}
+
 /**
  * Ask the hub which machines it fronts. Only a complete, valid answer changes the fleet: a list makes it, a 404 or a
  * JSON body that is not a list means single-machine mode. An aborted or timed-out request never changes anything; a
  * network error or an unreadable body keeps the last known fleet and notes why ({@link useFleetListProblem}).
  */
 export async function detectFleet(signal?: AbortSignal): Promise<FleetMachine[] | null> {
+	const ticket = fleetGate.begin();
 	try {
 		const res = await fetch("/api/hub/machines", { signal });
 		if (res.ok) {
@@ -229,7 +268,10 @@ export async function detectFleet(signal?: AbortSignal): Promise<FleetMachine[] 
 				return fleet;
 			}
 			if (signal?.aborted) return fleet;
+			// An answer that a newer result (a stream frame, a later request) has already overtaken changes nothing.
+			if (!fleetGate.accept(ticket, body)) return fleet;
 			noteListProblem(null);
+			fleetKnownAt = Date.now();
 			setFleet(parseMachines(body));
 		} else if (res.status === 401) {
 			await noteUnauthorized(res);
@@ -260,15 +302,24 @@ export const FLEET_FIRST_ANSWER_MS = 30_000;
  * repeated), then keeps the machine list fresh. Returns false until the first answer; a silent hub is given
  * FLEET_FIRST_ANSWER_MS, then the app starts in single-machine mode.
  */
-export function useFleetReady(): boolean {
+export function useFleetReady(onFleetAnswered?: () => void): boolean {
 	const [ready, setReady] = useState(false);
+	const answered = useRef(onFleetAnswered);
+	answered.current = onFleetAnswered;
 	useEffect(() => {
 		let alive = true;
-		Promise.all([detectFleet(AbortSignal.timeout(FLEET_FIRST_ANSWER_MS)), detectHub()]).finally(() => {
+		const fleetAnswer = detectFleet(AbortSignal.timeout(FLEET_FIRST_ANSWER_MS)).finally(() => {
+			// Requests that need the fleet answer to pick their path start now, not after the hub-presence check.
+			if (alive) answered.current?.();
+		});
+		Promise.all([fleetAnswer, detectHub()]).finally(() => {
 			if (alive) setReady(true);
 		});
 		const timer = setInterval(() => {
-			if (!document.hidden) void detectFleet();
+			if (document.hidden) return;
+			// The hub pushes the machine list while its stream is live: ask rarely then.
+			if (isHubStreamLive() && Date.now() - fleetKnownAt < STREAMED_POLL_MS) return;
+			void detectFleet();
 		}, FLEET_POLL_MS);
 		return () => {
 			alive = false;
@@ -283,6 +334,9 @@ export function resetFleetForTests(): void {
 	fleet = null;
 	storedSelection = null;
 	listProblem = null;
+	listFailures = 0;
+	fleetKnownAt = 0;
+	fleetGate.reset();
 	emit();
 }
 

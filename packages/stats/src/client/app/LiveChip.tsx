@@ -26,13 +26,19 @@ export function machineStreamState(
 	receivedAt: number | null,
 	now: number,
 	failures = 0,
+	lostAt: number | null = null,
 ): { kind: "live" } | { kind: "stale"; ago: string } | { kind: "reconnecting" } | { kind: "not-live" } {
 	if (connected) return { kind: "live" };
+	// A stream that just dropped usually comes back by itself: nothing changes for a few seconds.
+	if (lostAt !== null && failures < NOT_LIVE_AFTER_FAILURES && now - lostAt < LIVE_GRACE_MS) return { kind: "live" };
 	// Refused again and again (e.g. a stats server of another version): say so plainly instead of "Reconnecting".
 	if (failures >= NOT_LIVE_AFTER_FAILURES) return { kind: "not-live" };
 	if (receivedAt !== null) return { kind: "stale", ago: ago(now - receivedAt) };
 	return { kind: "reconnecting" };
 }
+
+/** How long a dropped stream still reads as live; the chip says nothing about a blip shorter than this. */
+export const LIVE_GRACE_MS = 10_000;
 
 /** Refusals in a row after which the pill stops saying "Reconnecting" and says "Not live" with the reason. */
 export const NOT_LIVE_AFTER_FAILURES = 2;
@@ -69,15 +75,17 @@ function formatInterval(ms: number): string {
 }
 
 function MachineLiveChip() {
-	const { sync, indexingHours, connected, receivedAt, reason, failures, problem, requestSync } = useLiveStatus();
-	const now = useNow(sync.phase === "idle" ? 15_000 : null);
+	const { sync, indexingHours, connected, receivedAt, reason, failures, problem, lostAt, requestSync } =
+		useLiveStatus();
+	// Ticks every 5 s while the stream is down, so the grace ends on time.
+	const now = useNow(!connected ? 5_000 : sync.phase === "idle" ? 15_000 : null);
 
 	let body: ReactNode;
 	let title: string;
 	const pollMs = usePagePollMs();
 	const machineName = useLiveMachineName();
 	const [showWhy, setShowWhy] = useState(false);
-	const state = machineStreamState(connected, receivedAt, now, failures);
+	const state = machineStreamState(connected, receivedAt, now, failures, lostAt);
 	const notLive = state.kind === "not-live";
 	if (notLive) {
 		body = (
@@ -177,6 +185,8 @@ export interface FleetStream {
 	receivedAt: number | null;
 	/** Why the hub refused the stream, for the tooltip (e.g. too many dashboard tabs). */
 	reason?: string | null;
+	/** When an open stream was lost (ms); the chip waits out {@link LIVE_GRACE_MS} before saying so. */
+	lostAt?: number | null;
 }
 
 export interface FleetLiveView {
@@ -196,8 +206,14 @@ export function fleetLiveView(fleet: FleetMachine[], streams: Record<string, Fle
 	const total = reachable.length;
 	if (!total)
 		return { label: "No machines reachable", count: null, tone: "neutral", title: "No machine answers right now" };
-	const live = reachable.filter(machine => streams[machine.id]?.connected);
-	const downMachines = reachable.filter(machine => !streams[machine.id]?.connected);
+	const holds = (stream: FleetStream | undefined) =>
+		!!stream?.connected ||
+		(stream?.lostAt !== null &&
+			stream?.lostAt !== undefined &&
+			now - stream.lostAt < LIVE_GRACE_MS &&
+			!stream.reason);
+	const live = reachable.filter(machine => holds(streams[machine.id]));
+	const downMachines = reachable.filter(machine => !holds(streams[machine.id]));
 	const describe = (machine: FleetMachine) => {
 		const reason = streams[machine.id]?.reason;
 		return reason ? `${machine.name} (${reason})` : machine.name;
@@ -239,7 +255,8 @@ export function fleetStreamsAllowed(): boolean {
 	return typeof location !== "undefined" && location.protocol === "https:";
 }
 
-export const AUTO_REFRESH_TITLE = "live updates need the tailnet https address; this page refreshes every few seconds";
+export const AUTO_REFRESH_TITLE =
+	"live per-machine ingest status needs the tailnet https address; lists and machine health may still update live; this page refreshes every few seconds";
 
 function AutoRefreshChip() {
 	return (
@@ -252,7 +269,7 @@ function AutoRefreshChip() {
 
 function FleetLiveChip({ fleet }: { fleet: FleetMachine[] }) {
 	const streams = useFleetStreams(fleet);
-	const now = useNow(15_000);
+	const now = useNow(5_000);
 	const view = fleetLiveView(fleet, streams, now);
 	return (
 		<button
@@ -288,10 +305,13 @@ export function useFleetStreams(fleet: FleetMachine[]): Record<string, FleetStre
 		const update = (id: string, patch: Partial<FleetStream>) =>
 			setStreams(prev => {
 				if (!entries.current.has(id)) return prev;
-				const current = prev[id] ?? { connected: false, receivedAt: null, reason: null };
+				const current = prev[id] ?? { connected: false, receivedAt: null, reason: null, lostAt: null };
 				const next = { ...current, ...patch };
+				if (patch.connected === true) next.lostAt = null;
+				else if (patch.connected === false && current.connected) next.lostAt = Date.now();
 				return next.connected === current.connected &&
 					next.receivedAt === current.receivedAt &&
+					next.lostAt === current.lostAt &&
 					next.reason === current.reason
 					? prev
 					: { ...prev, [id]: next };

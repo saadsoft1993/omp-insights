@@ -1,20 +1,34 @@
-import { Menu } from "lucide-react";
-import { type ReactNode, useEffect, useState } from "react";
+import { Menu, Pin } from "lucide-react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
+import { usePinnedPages } from "../data/nav-pins";
 import { getHubReports, getHubVersion } from "../data/hub";
 import { useHubPresent } from "../data/hub-presence";
+import { principalVisibility, usePrincipal } from "../data/me";
 import { useQuery } from "../data/query";
 import { rangeMeta, TIME_RANGES } from "../data/range";
 import { useLiveStatus } from "../data/live";
 import type { TimeRange } from "../types";
 import { EmptyState, Segmented } from "../ui";
+import { startScrollActivity } from "../ui/scroll-activity";
+import { useWindowScrollAnchor } from "../ui/scroll-anchor";
 import * as statsTheme from "../useSystemTheme";
 import { CloseButton } from "./CloseButton";
+import { ExpiryBanner } from "./ExpiryBanner";
 import { isDialogOpen, isTypingTarget } from "./keys";
 import { LiveChip } from "./LiveChip";
 import { MachineBanner } from "./MachineBanner";
 import { useFleet } from "./machine";
 import { MachineSelect } from "./MachineSelect";
-import { type DashboardSection, type NavVisibility, NAV, navItem, shortcutSection } from "./nav";
+import {
+	audienceAllows,
+	type DashboardSection,
+	type NavVisibility,
+	NAV,
+	navItem,
+	pinnedLayout,
+	shortcutSection,
+} from "./nav";
+import { StepUpDialog } from "./StepUpDialog";
 import { ThemeToggle } from "./ThemeToggle";
 
 export interface ShellProps {
@@ -45,11 +59,6 @@ export function Shell({ section, onSectionChange, range, onRangeChange, children
 			return false;
 		}
 	});
-	useEffect(() => {
-		if (NAV.find(group => group.heading === "Settings")?.items.some(item => item.id === section)) {
-			setSettingsOpen(true);
-		}
-	}, [section]);
 	const toggleSettings = () => {
 		setSettingsOpen(open => {
 			const next = !open;
@@ -62,18 +71,61 @@ export function Shell({ section, onSectionChange, range, onRangeChange, children
 		});
 	};
 	const scrolled = useScrolled();
+	useWindowScrollAnchor();
+	useEffect(() => startScrollActivity(), []);
 	const { sync } = useLiveStatus();
 	const fleet = useFleet();
 	const hubPresent = useHubPresent();
+	const principal = usePrincipal();
+	// The owner's chrome (reports, version) is not asked for until the hub has said this browser is the owner's.
+	const ownerKnown = principal.kind === "owner";
 	const reports = useQuery(["hub-reports"], ({ signal }) => getHubReports(signal), {
-		enabled: hubPresent,
+		enabled: hubPresent && ownerKnown,
 		scope: "local",
+		live: false,
 	});
-	const visibility: NavVisibility = {
-		reports: new Set(reports.error ? [] : (reports.data?.reports?.map(report => report.id) ?? [])),
-	};
+	const visibility: NavVisibility = principalVisibility(
+		principal,
+		new Set(reports.error ? [] : (reports.data?.reports?.map(report => report.id) ?? [])),
+	);
+	const pins = usePinnedPages(hubPresent && (principal.kind === "owner" || principal.kind === "person"));
+	const groups = pinnedLayout(pins.pinned);
+	const sectionPinned = pins.pinned.includes(section);
+	const pinsReady = pins.ready && principal.kind !== "loading";
+	useEffect(() => {
+		if (!pinsReady) return;
+		if (!sectionPinned && NAV.find(group => group.heading === "Settings")?.items.some(item => item.id === section)) {
+			setSettingsOpen(true);
+		}
+	}, [section, sectionPinned, pinsReady]);
 	const visible = (item: (typeof NAV)[number]["items"][number]) =>
-		(!item.fleetOnly || !!fleet) && (!item.hubOnly || hubPresent) && (!item.visible || item.visible(visibility));
+		(!item.fleetOnly || !!fleet) &&
+		(!item.hubOnly || hubPresent) &&
+		audienceAllows(item, visibility) &&
+		(!item.visible || item.visible(visibility));
+	// Pinning moves a row to another group, which remounts it: put keyboard focus back on the moved row's pin button.
+	// The intent lives until the last queued save has settled and its (rollback) layout has rendered.
+	const focusPin = useRef<DashboardSection | null>(null);
+	const pinnedKey = pins.pinned.join(",");
+	useEffect(() => {
+		const target = focusPin.current;
+		if (target === null) return;
+		const button = document.querySelector(`.nav-pin[data-section="${target}"]`) as HTMLElement | null;
+		const active = document.activeElement;
+		const lost = !active || active === document.body || !active.isConnected;
+		if (!lost && active !== button) {
+			focusPin.current = null; // the user moved focus on purpose
+			return;
+		}
+		if (lost) {
+			const settingsItem = NAV.find(group => group.heading === "Settings")?.items.find(item => item.id === target);
+			if (button) button.focus();
+			else if (settingsItem && !pins.pinned.includes(target) && visible(settingsItem) && !settingsOpen) {
+				(document.querySelector(".nav-settings-toggle") as HTMLElement | null)?.focus();
+			}
+		}
+		if (!pins.saving) focusPin.current = null;
+	}, [pinnedKey, pins.error, pins.saving]);
 	useShortcuts(onSectionChange, onRangeChange, fleet !== null, hubPresent, visibility);
 
 	const go = (next: DashboardSection) => {
@@ -113,15 +165,17 @@ export function Shell({ section, onSectionChange, range, onRangeChange, children
 					<span className="topbar-slash">/</span>
 					<span className="topbar-title">stats</span>
 				</div>
-				{fleet ? <MachineSelect /> : <MachineBanner />}
+				{ownerKnown && (fleet ? <MachineSelect /> : <MachineBanner />)}
 				<div className="topbar-spacer" />
 				<div className="topbar-actions topbar-actions-narrow">
-					<span className="topbar-hide-narrow">
-						<LiveChip />
-					</span>
+					{ownerKnown && (
+						<span className="topbar-hide-narrow">
+							<LiveChip />
+						</span>
+					)}
 					<Segmented options={RANGE_OPTIONS} value={range} onChange={onRangeChange} aria-label="Time range" />
 					<ThemeToggle store={statsTheme} className="btn" data-variant="ghost" data-icon="true" iconSize={15} />
-					<CloseButton />
+					{ownerKnown && <CloseButton />}
 				</div>
 				{progress !== undefined && (
 					<div className="topbar-progress">
@@ -136,41 +190,70 @@ export function Shell({ section, onSectionChange, range, onRangeChange, children
 
 			{menuOpen && <div className="drawer-scrim" onClick={() => setMenuOpen(false)} role="presentation" />}
 			<nav className="sidebar" data-open={menuOpen} aria-label="Pages">
-				{NAV.filter(group => group.items.some(visible)).map(group => (
-					<div key={group.heading} className="nav-group">
-						{group.heading === "Settings" ? (
-							<button
-								type="button"
-								className="nav-heading nav-settings-toggle"
-								aria-expanded={settingsOpen}
-								onClick={toggleSettings}
-							>
-								Settings <span aria-hidden="true">{settingsOpen ? "▾" : "▸"}</span>
-							</button>
-						) : (
-							<div className="nav-heading">{group.heading}</div>
-						)}
-						{(group.heading !== "Settings" || settingsOpen) &&
-							group.items.filter(visible).map(item => (
-								<button
-									key={item.id}
-									type="button"
-									className="nav-row"
-									data-active={item.id === section}
-									aria-current={item.id === section ? "page" : undefined}
-									onClick={() => go(item.id)}
-								>
-									<item.icon size={15} />
-									<span className="nav-row-label" title={item.label}>
-										{item.label}
-									</span>
-									{item.hotkey && <kbd>G {item.hotkey.toUpperCase()}</kbd>}
-								</button>
-							))}
+				{pins.error && (
+					<div className="nav-pin-error micro" role="status">
+						{pins.error}
 					</div>
-				))}
+				)}
+				{groups
+					.filter(group => group.items.some(visible))
+					.map(group => (
+						<div key={group.heading} className="nav-group">
+							{group.heading === "Settings" ? (
+								<button
+									type="button"
+									className="nav-heading nav-settings-toggle"
+									aria-expanded={settingsOpen}
+									onClick={toggleSettings}
+								>
+									Settings <span aria-hidden="true">{settingsOpen ? "▾" : "▸"}</span>
+								</button>
+							) : (
+								<div className="nav-heading">{group.heading}</div>
+							)}
+							{(group.heading !== "Settings" || settingsOpen) &&
+								group.items.filter(visible).map(item => {
+									const isPinned = pins.pinned.includes(item.id);
+									const pinLabel = isPinned ? `Unpin ${item.label}` : `Pin ${item.label} to top`;
+									return (
+										<div key={item.id} className="nav-row-wrap" data-pinnable={pins.available}>
+											<button
+												type="button"
+												className="nav-row"
+												data-active={item.id === section}
+												aria-current={item.id === section ? "page" : undefined}
+												onClick={() => go(item.id)}
+											>
+												<item.icon size={15} />
+												<span className="nav-row-label" title={item.label}>
+													{item.label}
+												</span>
+												{item.hotkey && <kbd>G {item.hotkey.toUpperCase()}</kbd>}
+											</button>
+											{pins.available && (
+												<button
+													type="button"
+													className="nav-pin"
+													data-section={item.id}
+													data-pinned={isPinned}
+													aria-pressed={isPinned}
+													aria-label={pinLabel}
+													title={pinLabel}
+													onClick={() => {
+														focusPin.current = item.id;
+														pins.toggle(item.id);
+													}}
+												>
+													<Pin size={13} />
+												</button>
+											)}
+										</div>
+									);
+								})}
+						</div>
+					))}
 				<div className="sidebar-foot micro">
-					{hubPresent && <HubVersionLine />}
+					{hubPresent && ownerKnown && <HubVersionLine />}
 					<span>
 						<span className="kbd">1</span>–<span className="kbd">8</span> range
 					</span>
@@ -182,6 +265,7 @@ export function Shell({ section, onSectionChange, range, onRangeChange, children
 
 			<main className="shell-panel">
 				<div className="shell-content">
+					<ExpiryBanner />
 					{!hubPresent && navItem(section).hubOnly ? (
 						<EmptyState title="This page needs the omp hub, which isn't running behind this dashboard." />
 					) : (
@@ -189,6 +273,7 @@ export function Shell({ section, onSectionChange, range, onRangeChange, children
 					)}
 				</div>
 			</main>
+			<StepUpDialog />
 		</>
 	);
 }

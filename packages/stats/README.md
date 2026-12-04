@@ -29,6 +29,8 @@ The Accounts page combines per-machine login state with usage and quota readings
 
 When choosing a new account's priority, the hub applies the policy across the fleet. A machine that is offline receives the change when it returns. Existing `reclaimAbovePct` settings are retained; no new reclaim threshold is added automatically. Delete a priority policy on every machine if it is no longer needed.
 
+Each login card also has a **Usage cutoff**: a percentage from 50 to 100 (empty means the default, normally 90%) and an **Enforce (hard cap)** box. The quota bars turn red from the cutoff and show a thin marker where it sits. The card says whether the cutoff "Routes traffic" or is "Alert only", and why: the provider has one account, the account has no priority yet, or there is no usage data. Saving applies it on every machine and shows each machine's result (a machine that is offline gets it when it returns, and an older hub is marked as rejected); a hub that is not part of a fleet says "This machine only". Enforce is stored but not acted on yet; it needs a patch to omp. The row appears only when the machine's hub supports it, and is off for plugin-managed logins and API keys. If the hub has account changes turned off, Save reports that and the row goes read-only.
+
 ## Usage
 
 ### Via CLI

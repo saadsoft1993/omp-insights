@@ -433,6 +433,9 @@ describe("machine list refresh never loses the fleet to an abort", () => {
 			vi.fn(async () => new Response("<html>gateway</html>", { status: 200 })),
 		);
 		await detectFleet();
+		// One failed refresh is not news; the note shows from the second one in a row.
+		expect(fleetListProblem()).toBeNull();
+		await detectFleet();
 		expect(getFleet()?.map(m => m.id)).toEqual(["server", "macbook"]);
 		expect(fleetListProblem()).toBe("the machine list came back unreadable");
 	});
@@ -443,6 +446,7 @@ describe("machine list refresh never loses the fleet to an abort", () => {
 			"fetch",
 			vi.fn(async () => new Response("not json", { status: 200 })),
 		);
+		await detectFleet();
 		await detectFleet();
 		expect(fleetListProblem()).not.toBeNull();
 		installGlobal(

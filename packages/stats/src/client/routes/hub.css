@@ -1122,3 +1122,236 @@
 	height: auto;
 	min-height: 32px;
 }
+
+/* Sessions: a crew supervisor's expansion (its lanes, queue and finished lanes). */
+.crew-members {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	padding: 10px 16px 14px;
+}
+.crew-lanes,
+.crew-queued {
+	display: flex;
+	flex-direction: column;
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+.crew-lane {
+	display: flex;
+	align-items: flex-start;
+	gap: 8px;
+	border-radius: var(--r-control);
+}
+.crew-lane[data-selected="true"] {
+	background: var(--selected);
+}
+.crew-lane-main {
+	display: flex;
+	flex: 1 1 auto;
+	align-items: flex-start;
+	gap: 10px;
+	min-width: 0;
+	padding: 6px 8px;
+	border: 0;
+	border-radius: var(--r-control);
+	background: none;
+	color: inherit;
+	font: inherit;
+	text-align: left;
+	cursor: pointer;
+}
+.crew-lane-main:hover:not(:disabled) {
+	background: var(--hover);
+}
+.crew-lane-main:disabled {
+	cursor: default;
+}
+.crew-lane-main .sd-dot {
+	margin-top: 6px;
+}
+.crew-lane-text {
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+}
+.crew-lane-text .cell-secondary {
+	overflow-wrap: anywhere;
+}
+.crew-lane-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 2px 8px;
+}
+.crew-lane-title {
+	font-size: 12px;
+	color: var(--ink-2);
+}
+.crew-lane-mr {
+	flex: none;
+	padding: 6px 8px;
+	font-size: 12px;
+	font-weight: 500;
+}
+.crew-section {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+.crew-section-title {
+	margin: 0;
+	font-size: 12px;
+	font-weight: 500;
+	color: var(--ink-3);
+	cursor: default;
+}
+.crew-finished > summary {
+	cursor: pointer;
+}
+.crew-queued li {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: 2px 8px;
+	padding: 4px 8px;
+}
+@media (max-width: 640px) {
+	.crew-members {
+		padding: 8px 8px 12px;
+	}
+}
+/* Sessions: "Waiting for you" under a row that needs the owner (decisions, alerts, stuck members, last work). */
+.attn-panel {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	padding: 10px 16px 14px;
+	min-width: 0;
+}
+.attn-head {
+	font-size: 12px;
+	font-weight: 600;
+	color: var(--ink-2);
+	cursor: pointer;
+}
+.attn-sec {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	margin-top: 8px;
+}
+.attn-title {
+	margin: 0;
+	font-size: 12px;
+	font-weight: 500;
+	color: var(--ink-3);
+}
+.attn-list {
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+.attn-item {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	min-width: 0;
+}
+.attn-meta {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 4px 8px;
+}
+.attn-text {
+	margin: 0;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+.attn-answer {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+.attn-answer-label {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+.attn-answer-text {
+	box-sizing: border-box;
+	width: 100%;
+	max-width: 640px;
+	min-height: 64px;
+	resize: vertical;
+}
+/* The same panel as a compact strip above the drawer's tabs: visible on every tab, never taller than the screen allows. */
+.sd-attn {
+	max-height: 40vh;
+	overflow-y: auto;
+	margin-bottom: 8px;
+	border: 1px solid var(--accent-line);
+	border-radius: var(--r-control);
+	background: var(--accent-soft);
+}
+.sd-qopts-ro {
+	margin: 0 0 6px;
+	padding-left: 20px;
+	color: var(--ink-2);
+}
+.sd-attn .attn-panel {
+	padding: 8px 12px;
+	gap: 6px;
+}
+@media (max-width: 640px) {
+	.attn-panel {
+		padding: 8px 8px 12px;
+	}
+	.sd-attn {
+		max-height: 35vh;
+	}
+	.sd-attn .attn-panel {
+		padding: 6px 8px;
+	}
+	.attn-answer-text {
+		max-width: none;
+	}
+}
+.sd-qhead {
+	margin: 0.25rem 0;
+}
+.sd-lead {
+	margin: 0.5rem 0;
+}
+.sd-lead > summary {
+	cursor: pointer;
+	font-weight: 600;
+}
+.sd-qtable-wrap {
+	overflow-x: auto;
+}
+.sd-qtable {
+	border-collapse: collapse;
+	font-size: 0.9em;
+}
+.sd-qtable th,
+.sd-qtable td {
+	padding: 0.25rem 0.5rem;
+	border: 1px solid var(--border, rgba(128, 128, 128, 0.35));
+	text-align: left;
+	vertical-align: top;
+}
+.sd-qcode {
+	white-space: pre-wrap;
+	max-height: 20rem;
+	overflow: auto;
+}
+.plan-scroll {
+	max-height: 32rem;
+	overflow: auto;
+}

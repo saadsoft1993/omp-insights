@@ -1,5 +1,18 @@
-import type { SessionSummary } from "../types";
+import type { RunKind, SessionSummary } from "../types";
 import { compareSessionEnd, sessionRowKey } from "./session-rows";
+
+/** Run kinds the Runs filter offers, in display order; `All runs` is the absence of a filter. */
+export const RUN_KIND_LABELS: Record<RunKind, string> = {
+	interactive: "Interactive",
+	print: "Print",
+	rpc: "RPC",
+	subagent: "Subagent",
+};
+
+/** The hub can only control interactive sessions; every other kind is watched, not driven. */
+export function isViewOnly(row: SessionSummary): boolean {
+	return row.runKind !== "interactive";
+}
 
 export type HistoryRow = SessionSummary & { machine: string };
 export interface Cursor {

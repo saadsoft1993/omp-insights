@@ -1,0 +1,116 @@
+{
+ "crewSummaries": {
+  "32c66e75adc5958730245174cc5002f7": {
+   "lanes": [
+    {
+     "finished": true,
+     "state": "live",
+     "title": "solo"
+    }
+   ],
+   "queued": [
+    "t"
+   ]
+  },
+  "86b8e51396fa3a349e2715203e814d74": {
+   "lanes": [
+    {
+     "finished": true,
+     "repo": "r",
+     "state": "live",
+     "title": "lane 0"
+    },
+    {
+     "finished": false,
+     "repo": "r",
+     "state": "live",
+     "title": "lane 1"
+    },
+    {
+     "finished": false,
+     "repo": "r",
+     "state": "live",
+     "title": "lane 2"
+    },
+    {
+     "finished": false,
+     "repo": "r",
+     "state": "live",
+     "title": "lane 3"
+    },
+    {
+     "finished": false,
+     "repo": "r",
+     "state": "live",
+     "title": "lane 4"
+    },
+    {
+     "finished": true,
+     "repo": "r",
+     "state": "live",
+     "title": "lane 5"
+    }
+   ],
+   "queued": []
+  }
+ },
+ "machines": [
+  {
+   "at": 1,
+   "id": "self",
+   "state": "fresh"
+  }
+ ],
+ "now": 5,
+ "sessions": [
+  {
+   "busy": false,
+   "crew": {
+    "name": "n0",
+    "run": "r1",
+    "summaryRef": "86b8e51396fa3a349e2715203e814d74"
+   },
+   "instanceId": "m0",
+   "lastActivityAt": 0
+  },
+  {
+   "busy": false,
+   "crew": {
+    "name": "n1",
+    "run": "r1",
+    "summaryRef": "86b8e51396fa3a349e2715203e814d74"
+   },
+   "instanceId": "m1",
+   "lastActivityAt": 1
+  },
+  {
+   "busy": false,
+   "crew": {
+    "name": "n2",
+    "run": "r1",
+    "summaryRef": "86b8e51396fa3a349e2715203e814d74"
+   },
+   "instanceId": "m2",
+   "lastActivityAt": 2
+  },
+  {
+   "crew": {
+    "name": "o",
+    "run": "r2",
+    "summaryRef": "32c66e75adc5958730245174cc5002f7"
+   },
+   "instanceId": "o1"
+  },
+  {
+   "crew": {
+    "name": "nosummary",
+    "run": "r3"
+   },
+   "instanceId": "p1"
+  },
+  {
+   "busy": true,
+   "instanceId": "plain"
+  }
+ ]
+}
